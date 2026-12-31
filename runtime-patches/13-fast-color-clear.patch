@@ -1,0 +1,122 @@
+diff --git a/runtime/src/gfx/vulkan/backend.h b/runtime/src/gfx/vulkan/backend.h
+index a97786cc66db9f9198ae42b88a5d920c0d2ae43b..593a19738c02061661d9ae02c42980dbdb0de2fc 100644
+--- a/runtime/src/gfx/vulkan/backend.h
++++ b/runtime/src/gfx/vulkan/backend.h
+@@ -205,6 +205,7 @@ void sampler_smoke_test();
+ VkImageView sampled_texture_view(Surface*,const uint32_t* texWords);
+ Surface* find_or_create_surface(const SurfaceDesc&,bool forRendering);
+ bool requested_dump_frame(uint64_t frame);
++bool fast_clear_color(const uint32_t* regs);
+ bool clear_color_as_depth(const uint32_t* regs);
+ Surface* color_target(const uint32_t*,int,uint32_t* slice=nullptr);
+ Surface* depth_target(const uint32_t*,uint32_t* slice=nullptr);
+diff --git a/runtime/src/gfx/vulkan/draw.cpp b/runtime/src/gfx/vulkan/draw.cpp
+index 4a108fc214a367bb8bff0eb76a7c1c23cd54287e..b1529b193de4690997ac2c109f97755a23a27d39 100644
+--- a/runtime/src/gfx/vulkan/draw.cpp
++++ b/runtime/src/gfx/vulkan/draw.cpp
+@@ -2749,6 +2749,11 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
+       LOG("[vk] frame=%llu draw=%llu skipped=%s cb0=%08X", frame, drawId,
+           reason, r[mmCB_COLOR0_BASE]);
+   };
++  if (r[gx2::kFastClear] && prim == 0x11 && count == 4 && instances == 1 &&
++      !indexAddr && !baseVertex && fast_clear_color(r)) {
++    if (trace) LOG("[vk] frame=%llu draw=%llu fast-clear=%08X", frame, drawId, r[mmCB_COLOR0_BASE]);
++    return;
++  }
+   if (r[gx2::kClearAsDepth] && prim == 0x11 && count == 4 && instances == 1 &&
+       clear_color_as_depth(r)) {
+     if (trace) LOG("[vk] frame=%llu draw=%llu clear-as-depth=%08X", frame, drawId, r[mmDB_DEPTH_BASE]);
+diff --git a/runtime/src/gfx/vulkan/smoke.cpp b/runtime/src/gfx/vulkan/smoke.cpp
+index 1943f5ac9eae16208fe7ac3e58759991ca4f9939..83c1e2b1f01ebb858a5224856d9f610c748ce5bc 100644
+--- a/runtime/src/gfx/vulkan/smoke.cpp
++++ b/runtime/src/gfx/vulkan/smoke.cpp
+@@ -574,6 +574,44 @@ void clear_as_depth_check() {
+     rgba_is(read_image(*s, VK_IMAGE_ASPECT_COLOR_BIT, 4), expected, "clear-as-depth left stale color");
+     state(8, false); state(0, false);
+     require(!r[gx2::kFastClear] && !r[gx2::kClearAsDepth], "fast clear flags remained set");
++    // Ordinary GX2 fast clear uses pixel-space vertices, not a depth alias.
++    // Start with white so clearing just the top-right quadrant fails this test.
++    r[mmCB_COLOR0_BASE] = mem::host_alloc(w*h*2, 256);
++    r[mmCB_COLOR0_INFO] = 7u << 2;
++    r[Latte::REGADDR::CB_COLOR_CONTROL] = 0x00cc0000;
++    r[Latte::REGADDR::CB_TARGET_MASK] = 0xffffffff;
++    const float corners[4][4] = {{0,0,0,1},{w,0,0,1},{0,h,0,1},{w,h,0,1}};
++    auto* vs = r + mmSQ_ALU_CONSTANT0_0 + 0x400;
++    std::memcpy(vs, corners, sizeof corners);
++    const float neutral[4] = {127.f/255,127.f/255,0,0};
++    std::memcpy(r + mmSQ_ALU_CONSTANT0_0, neutral, sizeof neutral);
++    require(!fast_clear_color(r), "ordinary quad mistaken for fast clear");
++    state(0, true);
++    r[Latte::REGADDR::PA_SC_GENERIC_SCISSOR_BR]--;
++    require(!fast_clear_color(r), "partial scissor expanded to full color clear");
++    r[Latte::REGADDR::PA_SC_GENERIC_SCISSOR_BR]++;
++    vs[4] = 0;
++    require(!fast_clear_color(r), "partial rectangle expanded to full color clear");
++    std::memcpy(vs, corners, sizeof corners);
++    r[Latte::REGADDR::CB_TARGET_MASK] = 1;
++    require(!fast_clear_color(r), "masked color clear overwrote other channels");
++    r[Latte::REGADDR::CB_TARGET_MASK] = 0xffffffff;
++    const float oldScale = res_scale();
++    for (float scale : {1.f, 1.5f, 2.f}) {
++        set_res_scale(scale);
++        latch_res_scale();
++        auto* rg = color_target(r, 0);
++        require(rg && rg->extent.width == w*scale && rg->extent.height == h*scale, "RG8 extent");
++        clear_image(*rg, white);
++        gx2::execute(packet, std::size(packet));
++        auto pixels = read_image(*rg, VK_IMAGE_ASPECT_COLOR_BIT, 2);
++        require(std::all_of(pixels.begin(), pixels.end(), [](uint8_t v) { return v == 127; }),
++                "GX2 fast clear missed part of the distortion texture");
++    }
++    set_res_scale(oldScale);
++    latch_res_scale();
++    state(0, false);
++    fprintf(stderr,"[renderer smoke] full RG8 fast clear at 1x, 1.5x and 2x passed\n");
+     std::copy(saved.begin(), saved.end(), r);
+     fprintf(stderr,"[renderer smoke] GX2 clear-as-depth isolation and readback passed\n");
+ }
+diff --git a/runtime/src/gfx/vulkan/surfaces.cpp b/runtime/src/gfx/vulkan/surfaces.cpp
+index 30b352eb3d091e0e10455288d9bdacb269b63d74..d83dd45fedda96f6cc90a5003522c39c51c5dc55 100644
+--- a/runtime/src/gfx/vulkan/surfaces.cpp
++++ b/runtime/src/gfx/vulkan/surfaces.cpp
+@@ -1248,6 +1248,40 @@ void clear_color(const uint32_t*,uint32_t cb,const float rgba[4]) {
+     clear_color_range(s,first,num,rgba);
+ }
+ 
++// GX2 fast-clear vertices are in window pixels. Sending them through the
++// regular clip-space path only covers the upper-right quadrant. In particular,
++// the map displacement texture must be neutral everywhere before effects draw.
++bool fast_clear_color(const uint32_t* regs) {
++    if (!regs[gx2::kFastClear] || regs[gx2::kClearAsDepth] || !regs[mmCB_COLOR0_BASE] ||
++        regs[Latte::REGADDR::CB_COLOR_CONTROL] != 0x00cc0000 ||
++        (regs[Latte::REGADDR::CB_TARGET_MASK] & 0xf) != 0xf ||
++        (regs[Latte::REGADDR::DB_DEPTH_CONTROL] & 3)) return false;
++
++    const uint32_t tile = regs[mmCB_COLOR0_TILE];
++    const uint32_t w = tile & 0xffff, h = regs[mmCB_COLOR0_FRAG];
++    const uint32_t tl = regs[Latte::REGADDR::PA_SC_GENERIC_SCISSOR_TL];
++    const uint32_t br = regs[Latte::REGADDR::PA_SC_GENERIC_SCISSOR_BR];
++    if (!w || !h || (tile & gx2::kColorTarget3D) || gx2::color_target_slices(tile) != 1 ||
++        (tl & 0x7fff7fff) || (br & 0x7fff) < w || ((br >> 16) & 0x7fff) < h) return false;
++
++    // Only replace a complete, unmasked rectangle in the observed UNORM formats.
++    const uint32_t info = regs[mmCB_COLOR0_INFO], fmt = (info >> 2) & 0x3f;
++    if ((info & 0x7000) || (fmt != 1 && fmt != 7 && fmt != 8 && fmt != 0x1a)) return false;
++    float vertices[4][4];
++    std::memcpy(vertices, regs + mmSQ_ALU_CONSTANT0_0 + 0x400, sizeof vertices);
++    for (unsigned i = 0; i < 4; ++i) {
++        const auto& v = vertices[i];
++        if (v[0] != float(i & 1 ? w : 0) || v[1] != float(i & 2 ? h : 0) ||
++            v[2] != 0.f || v[3] != 1.f) return false;
++    }
++    auto* color = color_target(regs, 0);
++    if (!color) return false;
++    float rgba[4];
++    std::memcpy(rgba, regs + mmSQ_ALU_CONSTANT0_0, sizeof rgba);
++    clear_color_range(color, 0, 1, rgba);
++    return true;
++}
++
+ // Cemu RendererCore.cpp, LatteDraw_handleSpecialState8_clearAsDepth:
+ // GX2 can clear a color allocation through a temporary depth binding.
+ // Our DB_DEPTH_BASE stores a byte address, HTILE_DATA_BASE stores dimensions.

@@ -1,0 +1,7 @@
+* text=auto eol=lf
+Start.cmd text eol=crlf
+launcher/English.txt text eol=lf whitespace=-blank-at-eol
+launcher/Japanese.txt text eol=lf whitespace=-blank-at-eol
+# Unified diff context contains significant leading and trailing whitespace.
+runtime-patches/*.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab
+launcher/yarn.png binary

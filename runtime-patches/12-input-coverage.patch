@@ -1,0 +1,66 @@
+diff --git a/runtime/tools/input_sdl_test.cpp b/runtime/tools/input_sdl_test.cpp
+index 2cfa478..a98ce18 100644
+--- a/runtime/tools/input_sdl_test.cpp
++++ b/runtime/tools/input_sdl_test.cpp
+@@ -153,6 +153,61 @@ int main(){
+   assert(motorLow==0);puts("input_sdl_test: no window has the keyboard here, rumble checked with the motors still only");
+  }
+  rumble::reset();
++ assert(SDL_DetachVirtualJoystick(padId));
++ for(SDL_Event e;SDL_PollEvent(&e);)input::handle_event(e);
++ input::update();
++ assert(input::read().buttons==0 && input::read().lx==0);
++ for (int mode=0;mode<2;mode++){
++    auto layout=input_map::Mapping::defaults();
++    layout.deadzone=0.18f;
++    if(mode) {
++        layout.pad[input_map::kA]=input_map::kPadA;
++        layout.pad[input_map::kB]=input_map::kPadB;
++        layout.pad[input_map::kX]=input_map::kPadX;
++        layout.pad[input_map::kY]=input_map::kPadY;
++    }
++    input_map::set_current(layout,false);
++    const SDL_JoystickID id=SDL_AttachVirtualJoystick(&desc);
++    assert(id && id!=padId);
++    for(SDL_Event e;SDL_PollEvent(&e);)input::handle_event(e);
++    auto* pad=SDL_OpenJoystick(id);
++    assert(pad);
++    auto read=[&](){SDL_UpdateJoysticks();input::update();return input::read();};
++    const uint32_t expected[]={mode?input::kA:input::kB,mode?input::kB:input::kA,mode?input::kX:input::kY,mode?input::kY:input::kX,
++        input::kMinus,input::kHome,input::kPlus,input::kStickL,input::kStickR,input::kL,input::kR,input::kUp,input::kDown,input::kLeft,input::kRight};
++    // SDL positions: face buttons, menu, sticks, shoulders and directional pad.
++    for(int i=0;i<15;i++) {
++        assert(SDL_SetJoystickVirtualButton(pad,i,true));
++        assert(read().buttons==expected[i]);
++        assert(SDL_SetJoystickVirtualButton(pad,i,false));
++        assert(read().buttons==0);
++    }
++    // Exercise all eight stick directions and the configured dead zone.
++    for(int i=0;i<4;i++){
++        for(int direction:{-1,1}){
++            assert(SDL_SetJoystickVirtualAxis(pad,i,direction*32767));
++            auto state=read();
++            const float values[]={state.lx,-state.ly,state.rx,-state.ry};
++            assert(values[i]*direction>0.99f);
++        }
++        assert(SDL_SetJoystickVirtualAxis(pad,i,1000));
++        auto state=read();
++        assert(state.lx==0 && state.ly==0 && state.rx==0 && state.ry==0);
++    }
++    for(int i=4;i<6;i++){
++        assert(SDL_SetJoystickVirtualAxis(pad,i,32767));
++        assert(read().buttons==(i==4?input::kZL:input::kZR));
++        assert(SDL_SetJoystickVirtualAxis(pad,i,-32768));
++        assert(read().buttons==0);
++    }
++    assert(SDL_SetJoystickVirtualButton(pad,0,true));
++    assert(read().buttons!=0);
++    SDL_CloseJoystick(pad);
++    assert(SDL_DetachVirtualJoystick(id));
++    for(SDL_Event e;SDL_PollEvent(&e);)input::handle_event(e);
++    assert(read().buttons==0);
++    printf("Layout %d: all 25 actions, dead zone, disconnect/reconnect passed\n",mode);
++ }
+  SDL_DestroyWindow(controls);SDL_DestroyWindow(game);input::set_prompt_window(nullptr);
+  SDL_Quit();puts("input_sdl_test: keyboard mapping, focus, touch, Pro mode, guarded save-state shortcuts, rumble passed");
+ }

@@ -1,0 +1,55 @@
+diff --git a/runtime/src/game_languages.cpp b/runtime/src/game_languages.cpp
+index 019dda8f8b6b42d0cf4e442ee133071b11ecf491..5af946b86b36369d809e1dd08caf5ddec4e558e2 100644
+--- a/runtime/src/game_languages.cpp
++++ b/runtime/src/game_languages.cpp
+@@ -26,7 +26,7 @@ const std::vector<Variant>& variants() {
+         {2, kUsa, "French (North America)"},  {2, kEurope, "French (Europe)"},
+         {5, kUsa, "Spanish (Latin America)"}, {5, kEurope, "Spanish (Europe)"},
+         {3, kEurope, "German"},               {4, kEurope, "Italian"},
+-        {0, kJapan, "Japanese"},
++        {0, kJapan, "Japanese"}, {8, kEurope, "Dutch"},
+     };
+     return v;
+ }
+diff --git a/runtime/src/game_languages.h b/runtime/src/game_languages.h
+index dfb8a326a6692edb350a91cc9bed5a3284ad2158..42301f42d78ec1c8364cf7ff69a94575b4ec1c5d 100644
+--- a/runtime/src/game_languages.h
++++ b/runtime/src/game_languages.h
+@@ -1,8 +1,5 @@
+-// The languages TP HD shows its text in. The game (Zelda.rpx) picks /res/Msg<suffix>/ by its language
+-// (0x1014B6AF: 0 ja, 1 en, 2 fr, 3 de, 4 it, 5 es) and the console's region (0x1014B6B0), 0x02A6B968, and every
+-// variant is on the disc: Msgus, Msgusfr, Msgussp (USA), Msguk, Msgfr, Msgsp, Msgde, Msgit (Europe), Msgjp. The
+-// runtime reports the console language (UCReadSysConfig cafe.language) and the region (MCP_GetSysProdSettings)
+-// of the chosen variant. A language the game lacks (Chinese, Korean, Dutch, Portuguese, Russian) gets English.
++// JP v32 language and region pairs reported by the desktop runtime.
++// The partial Portuguese and Russian tables are merged over EU English by the launcher.
+ #pragma once
+ #include <string>
+ #include <vector>
+diff --git a/runtime/src/hle/fs.cpp b/runtime/src/hle/fs.cpp
+index 2f5bd37b6e5cf4127623d3184da6fe337a5eaa67..b6e2b2ae91ca18735780bcb2a5ce89e1378c2a12 100644
+--- a/runtime/src/hle/fs.cpp
++++ b/runtime/src/hle/fs.cpp
+@@ -176,7 +176,7 @@ std::string read_path(const std::string& guest,const std::string& mode="rb") {
+         const auto local=locale+guest.substr(4);
+         std::error_code ec;
+         if(std::filesystem::is_regular_file(local,ec)) {
+-            if (std::getenv("WWHD_FS_TRACE")) LOG("[zh-CN] %s",guest.c_str());
++            if (std::getenv("WWHD_FS_TRACE")) LOG("[locale] %s",guest.c_str());
+             return local;
+         }
+     }
+diff --git a/runtime/tools/game_languages_test.cpp b/runtime/tools/game_languages_test.cpp
+index b6b641839509b9b2d331effcbae6ada3a2609b72..d95aa9fc2579282201d5f2d941fd7d8d3e271ab2 100644
+--- a/runtime/tools/game_languages_test.cpp
++++ b/runtime/tools/game_languages_test.cpp
+@@ -9,7 +9,8 @@ namespace hostui { bool get(const char*, std::string&) { return false; } }
+ void log_msg(const char*, ...) {}
+ int main() {
+     using namespace game_lang;
+-    assert(variants().size() == 9);
++    assert(variants().size() == 10);
++    assert(choose(8, "eu").language == 8 && choose(8, "eu").region == kEurope);
+     assert(choose(3, "").region == kEurope && std::string(choose(3, "").name) == "German");
+     assert(choose(1, "").region == kUsa && choose(1, "eu").region == kEurope && choose(2, "Europe").region == kEurope);
+     assert(choose(0, "us").region == kJapan);  // Japanese text only with the Japanese region

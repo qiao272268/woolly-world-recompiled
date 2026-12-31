@@ -1,0 +1,78 @@
+name: Desktop checks
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Check public files and reachable history
+        run: python check_release.py --history
+      - name: Replay runtime patches with filtered sources
+        run: python yww.py check-patches
+  smoke:
+    needs: source
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: 3
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Windows toolchain
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./bootstrap.ps1 -CI
+      - name: Linux toolchain
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang ninja-build libvulkan-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev libxkbcommon-dev libasound2-dev libpulse-dev libudev-dev
+      - name: macOS toolchain
+        if: runner.os == 'macOS'
+        run: |
+          brew install ninja vulkan-headers vulkan-loader molten-vk
+          echo "CMAKE_PREFIX_PATH=$(brew --prefix)" >> "$GITHUB_ENV"
+      - name: Driver, archive and privacy tests
+        run: python -m unittest -v
+      - name: Windows launcher without game data
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python desktop.py prepare
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($lang in '--zh','--en','--ja') {
+            $process = Start-Process .build/jp-v32/cmake/YoshiLauncher.exe -ArgumentList '--self-test',$lang -PassThru -Wait -WindowStyle Hidden
+            if ($process.ExitCode) { throw "Launcher self-test failed for $lang" }
+          }
+      - name: Verify pinned runtime and build with stubs
+        run: python yww.py smoke
+      - name: Input and controller tests
+        shell: pwsh
+        run: |
+          $dir = '.build/smoke/cmake'
+          cmake --build $dir --target input_map_test input_sdl_test
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ctest --test-dir $dir -R '^(input_mapping|sdl_input)$' --no-tests=error --output-on-failure --timeout 60
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }

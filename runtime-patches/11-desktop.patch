@@ -1,0 +1,1334 @@
+diff --git a/runtime/src/core.cpp b/runtime/src/core.cpp
+index a1c82e1..a22e07c 100644
+--- a/runtime/src/core.cpp
++++ b/runtime/src/core.cpp
+@@ -355,7 +355,10 @@ uint32_t register_host(PpcFunc fn, const char* name) {
+ extern "C" void ppc_dispatch(Cpu* c) {
+     // Debug: WWHD_DISPATCH_TRACE=1 logs indirect dispatches made from the
+     // constructor region around f_02B3DB70 (and any dispatch to address 0).
+-    if (getenv("WWHD_DISPATCH_TRACE") &&
++    // Dispatch runs tens of thousands of times per frame. UCRT scans the
++    // entire environment under a lock, even when tracing is disabled.
++    static const bool trace_dispatch = getenv("WWHD_DISPATCH_TRACE") != nullptr;
++    if (trace_dispatch &&
+         ((c->lr >= 0x02B38000u && c->lr < 0x02B3E000u) || c->pc == 0))
+         LOG("[dispatch] pc=%08X lr=%08X ctr=%08X", c->pc, c->lr, c->ctr);
+     PpcFunc f = dispatch::lookup(c->pc);
+diff --git a/runtime/src/gfx/vulkan/backend.cpp b/runtime/src/gfx/vulkan/backend.cpp
+index 0b3cc13..590f5ae 100644
+--- a/runtime/src/gfx/vulkan/backend.cpp
++++ b/runtime/src/gfx/vulkan/backend.cpp
+@@ -1,3 +1,4 @@
++#include "../../yww_perf.h"
+ #ifndef VK_ENABLE_BETA_EXTENSIONS
+ #define VK_ENABLE_BETA_EXTENSIONS
+ #endif
+@@ -55,6 +56,7 @@ namespace gx2 { uint64_t flips_presented(); void checkpoint_vulkan_caches(); }
+ #include "../../interp.h"
+ 
+ namespace gfxvk {
++bool demand_busy();
+ Renderer R;
+ static bool nullSampledImages = false;
+ bool null_sampled_images_enabled() { return nullSampledImages; }
+@@ -74,7 +76,7 @@ struct WaitTiming { uint64_t count = 0, ns = 0; };
+ struct PresentTiming { WaitTiming acquire, present, idle; };
+ WaitTiming submitWait, presentSubmitWait;
+ PresentTiming screenTiming[2];
+-constexpr size_t maxPipelineCacheBytes = 64u * 1024u * 1024u;
++constexpr size_t maxPipelineCacheBytes = 256u * 1024u * 1024u;
+ std::string pipelineCachePath;
+ uint64_t pipelineCacheAttemptFrame = 0;
+ bool compatible_pipeline_cache(const std::vector<uint8_t>& bytes) {
+@@ -164,7 +166,7 @@ void init_pipeline_cache() try {
+   if (result!=VK_SUCCESS) {
+     R.pipelineCache=VK_NULL_HANDLE;
+     LOG("[vulkan cache] creation failed (%d); continuing without cache",result);
+-  } else if (perf_enabled()) {
++  } else if (perf_enabled() || yperf::active) {
+     LOG("[vulkan cache] loaded %zu bytes; persistence %s",bytes.size(),
+         pipelineCachePath.empty()?"disabled":pipelineCachePath.c_str());
+   }
+@@ -178,12 +180,14 @@ void init_pipeline_cache() try {
+ // profWait: also report the wait to the render-thread profiler (render_prof.h)
+ template<class F> VkResult timed_call(WaitTiming& timing, F&& call, int profWait = -1) {
+   const bool profiled = profWait >= 0 && rprof::enabled();
+-  if (!perf_enabled() && !profiled) return call();
++  if (!perf_enabled() && !profiled && !yperf::active) return call();
+   auto start = std::chrono::steady_clock::now();
+   VkResult result = call();
+   const uint64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+       std::chrono::steady_clock::now() - start).count();
+   if (perf_enabled()) { ++timing.count; timing.ns += ns; }
++  if (yperf::active && profWait >= 0)
++    yperf::add(profWait==rprof::kWaitGpu ? yperf::Gpu : profWait==rprof::kWaitPresent ? yperf::Present : yperf::Acquire, ns);
+   if (profiled) rprof::add_wait(rprof::Wait(profWait), ns);
+   return result;
+ }
+@@ -270,7 +274,7 @@ void start_pipeline_cache_write() {
+ void checkpoint_pipeline_cache() try {
+   poll_pipeline_cache_write(false);
+   if (R.pipelineCacheDirty && R.frame-R.pipelineCacheChangedFrame>=120 &&
+-      R.frame-pipelineCacheAttemptFrame>=120 && !pipelineCacheWrite.valid()) {
++      R.frame-pipelineCacheAttemptFrame>=600 && !pipelineCacheWrite.valid()) {
+     pipelineCacheAttemptFrame=R.frame;
+     start_pipeline_cache_write();
+   }
+@@ -1441,8 +1445,11 @@ void swap() {
+   buffer_cache_end_frame();
+   report_gpu_timestamps();
+   perf_hint::frame_done();
+-  checkpoint_pipeline_cache();
+-  vk::checkpoint_shader_cache(R.frame);
++  {
++    yperf::Timer snapshot(yperf::Checkpoint);
++    if (!demand_busy()) checkpoint_pipeline_cache();
++    vk::checkpoint_shader_cache(R.frame);
++  }
+   prewarm_pipelines();
+   latch_res_scale();
+   if (perf_enabled() || cpu_only_stats_enabled()) {
+@@ -2014,6 +2021,15 @@ static void init_device(std::vector<const char *> extensions,
+   VkPhysicalDeviceDynamicRenderingFeaturesKHR fdr{
+       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR};
+   f13.dynamicRendering = fdr.dynamicRendering = VK_TRUE;
++  if (yperf::smooth && !R.dynamicRenderingKHR) {
++    VkPhysicalDeviceVulkan13Features supported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
++    VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
++    query.pNext=&supported;
++    vkGetPhysicalDeviceFeatures2(R.physicalDevice,&query);
++    f13.pipelineCreationCacheControl=supported.pipelineCreationCacheControl;
++    yperf::probe=supported.pipelineCreationCacheControl==VK_TRUE;
++  }
++  LOG("[async] runtime compiler: %s; cache control: %s",yperf::smooth?"background":"synchronous",yperf::probe?"on":"off");
+   void *chain = R.dynamicRenderingKHR ? static_cast<void *>(&fdr) : &f13;
+   tail = R.dynamicRenderingKHR ? &fdr.pNext : &f13.pNext;
+   VkPhysicalDeviceRobustness2FeaturesEXT enabledRobustness2{
+@@ -2158,7 +2174,7 @@ void init() {
+   const SDL_WindowFlags windowFlags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE |
+                                       (hidden_windows() ? SDL_WINDOW_HIDDEN : 0);
+ #endif
+-  R.tv.window = SDL_CreateWindow("Twilight Princess HD — Vulkan", 1280, 720, windowFlags);
++  R.tv.window = SDL_CreateWindow("Yoshi's Woolly World — Vulkan", 1280, 720, windowFlags);
+   if (!R.tv.window)
+     throw std::runtime_error(SDL_GetError());
+ #ifdef __ANDROID__
+@@ -2457,6 +2473,7 @@ static void test_fullscreen_key() {
+ // window only hides it (WWHD_NO_GAMEPAD=1 starts without it).
+ static void quit_game() {
+   gx2::checkpoint_vulkan_caches();
++  yperf::flush();
+   std::_Exit(0);
+ }
+ static bool close_request(const SDL_Event& event) {
+@@ -2523,7 +2540,7 @@ void run_main_loop() {
+       char title[160];
+       int mode = interp::mode();
+       std::snprintf(title, sizeof title,
+-          "Twilight Princess HD: Recompiled (Vulkan) — %.0f fps%s%s · %gx%s",
++          "Yoshi's Woolly World (Vulkan) — %.0f fps%s%s · %gx%s",
+           double(frames - titleFrames) / elapsed,
+           mode ? " · " : "", mode ? interp::mode_name() : "",
+           double(requested_res_scale()), fxaa_enabled() ? " · FXAA" : "");
+diff --git a/runtime/src/gfx/vulkan/draw.cpp b/runtime/src/gfx/vulkan/draw.cpp
+index 55c0c58..4a108fc 100644
+--- a/runtime/src/gfx/vulkan/draw.cpp
++++ b/runtime/src/gfx/vulkan/draw.cpp
+@@ -1,3 +1,5 @@
++#include <unordered_set>
++#include "../../yww_perf.h"
+ // Vulkan draw submission. Guest state conventions follow Cemu (MPL-2.0).
+ #include "Cafe/HW/Latte/Core/FetchShader.h"
+ #include "Cafe/HW/Latte/Core/LatteCachedFBO.h"
+@@ -602,7 +604,7 @@ void release_pipeline(Pipeline& p) {
+ void build_pipeline(Pipeline& p, const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
+                     LatteFetchShader *fs, VkPrimitiveTopology topology,
+                     const std::array<Surface *, 8> &colors, Surface *depth,
+-                    vk::Shader* gs, bool speculative) {
++                    vk::Shader* gs, bool speculative, bool* cacheMiss=nullptr) {
+   std::array<VkFormat, 8> formats{};
+   uint32_t ncolor = 0;
+   for (int i = 0; i < 8; i++) {
+@@ -938,15 +940,25 @@ void build_pipeline(Pipeline& p, const uint32_t *r, vk::Shader *vs, vk::Shader *
+   ci.pColorBlendState = &bs;
+   ci.pDynamicState = &dy;
+   ci.layout = p.layout;
++
++  if (cacheMiss) ci.flags|=VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+   const auto pipelineStarted = std::chrono::steady_clock::now();
+   auto result = vkCreateGraphicsPipelines(R.device, R.pipelineCache, 1, &ci,
+                                           nullptr, &p.pipeline);
++  if (cacheMiss && result==VK_PIPELINE_COMPILE_REQUIRED) {
++    *cacheMiss=true;
++    return;
++  }
+   if (speculative) {
+     if (result != VK_SUCCESS) p.pipeline = VK_NULL_HANDLE;
+     p.trimFetch = nullptr;
+     p.trimVertex = nullptr;
+     return;
+   }
++  if (yperf::active) {
++    yperf::add(yperf::Pipelines,1);
++    yperf::elapsed(yperf::Pipeline, std::chrono::steady_clock::now()-pipelineStarted);
++  }
+   R.pipelineCreateNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+       std::chrono::steady_clock::now()-pipelineStarted).count();
+   ++R.pipelineCreates;
+@@ -1026,7 +1038,7 @@ void build_pipeline(Pipeline& p, const uint32_t *r, vk::Shader *vs, vk::Shader *
+ 
+ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
+                    LatteFetchShader *fs, VkPrimitiveTopology topology,
+-                   const std::array<Surface *, 8> &colors, Surface *depth, vk::Shader* gs = nullptr) {
++                   const std::array<Surface *, 8> &colors, Surface *depth, vk::Shader* gs = nullptr, bool allowDefer=false) {
+   if(preparation_stats_enabled())++R.cpuPreparation.pipelineLookups;
+   auto key = pipeline_key(r, vs, ps, fs, topology, colors, depth);
+   if (gs) {
+@@ -1058,6 +1070,19 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
+     return remember(it->second);
+   Pipeline p;
+   try {
++    if (allowDefer && demand::pool && demand::pool->pending.count(key))return demand::defer();
++    bool retry=demand::pool && demand::pool->failed.count(key);
++    bool missing=vs->deferred || (ps && ps->deferred);
++    bool probe=allowDefer && !retry && yperf::probe && !missing;
++    if (probe) {
++      bool cacheMiss=false;
++      build_pipeline(p,r,vs,ps,fs,topology,colors,depth,gs,false,&cacheMiss);
++      if(!cacheMiss)return remember(pipelines.emplace(key,std::move(p)).first->second);
++      release_pipeline(p);p={};
++    }
++    if(allowDefer && !retry &&
++       demand::enqueue(key,r,vs,ps,fs,topology,colors,depth))return demand::defer();
++    vk::require_spirv(vs,R.frame);vk::require_spirv(ps,R.frame);
+     build_pipeline(p, r, vs, ps, fs, topology, colors, depth, gs, false);
+     return remember(pipelines.emplace(key, std::move(p)).first->second);
+   } catch (...) {
+@@ -2156,6 +2181,7 @@ const char* draw_stream_out(const uint32_t* regs, uint32_t prim, uint32_t count,
+       4ull * (pair->es.dec->ringParameterCount + 1) > R.properties.limits.maxGeometryInputComponents))
+     return "geometry-unavailable";
+   auto* vs = geometry ? &pair->es : vk::translate(r, true, fs, fsKey, R.frame);
++  vk::require_spirv(vs,R.frame);
+   auto* gs = geometry ? &pair->gs : nullptr;
+   if (!vs || !vs->ready()) return "shader-unavailable";
+   auto* writer = geometry ? gs : vs;
+@@ -2359,8 +2385,9 @@ void trace_stream_out_vertex(uint64_t frame, uint64_t sequence, uint64_t drawId,
+ }
+ } // namespace
+ 
+-void prewarm_pipelines() { warmup::tick(); }
+-void stop_pipeline_warmup() { warmup::stop(); }
++bool demand_busy() { return demand::pool && !demand::pool->pending.empty(); }
++void prewarm_pipelines() { demand::tick(); warmup::tick(); }
++void stop_pipeline_warmup() { demand::finish(); warmup::stop(); }
+ 
+ // Exercise the same worker and publication path with the synthetic indexed
+ // stream-out fixture. This test requires neither archives nor a player cache.
+@@ -2472,6 +2499,7 @@ static void publish_exports(size_t count, uint64_t preserveBegin, uint64_t prese
+     const auto status = vkGetFenceStatus(R.device, slot.fence);
+     if (status == VK_NOT_READY) {
+       const auto started = std::chrono::steady_clock::now();
++      yperf::Timer stream_wait(yperf::Gpu);
+       vk_check(vkWaitForFences(R.device, 1, &slot.fence, VK_TRUE, UINT64_MAX), "stream export fence");
+       R.streamWaitNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+           std::chrono::steady_clock::now() - started).count();
+@@ -2798,11 +2826,17 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
+       uint64_t(pair->outputComponents) * pair->maxVertices > limits.maxGeometryTotalOutputComponents))
+     return skipped("geometry-unavailable");
+   auto* gs = pair ? &pair->gs : nullptr;
+-  auto* vs = pair ? &pair->es : vk::translate(r, true, fs, fsKey, R.frame, g_shader_state_gen);
++  // Only ordinary raster draws are candidates. Keep stream-out, geometry,
++  // depth-only work and full-screen copies on the exact path.
++  const bool allowDefer = yperf::smooth && R.frame>=160 && !geometry &&
++      !gx2::stream_out_enabled() && (r[REGADDR::CB_TARGET_MASK]&15) &&
++      (count>6 || instances>1 || (r[REGADDR::CB_COLOR_CONTROL]&0x100));
++  auto* vs = pair ? &pair->es : vk::translate(r, true, fs, fsKey, R.frame, g_shader_state_gen, allowDefer);
+   if (vs && vs->mapping.tfStorageBindingPoint >= 0) return skipped("stream-out-unavailable");
+-  auto *ps = vk::translate(r, false, fs, fsKey, R.frame, geometry ? ~uint64_t{0} : g_shader_state_gen);
++  auto *ps = vk::translate(r, false, fs, fsKey, R.frame, geometry ? ~uint64_t{0} : g_shader_state_gen, allowDefer);
++  if (!allowDefer) {vk::require_spirv(vs,R.frame);vk::require_spirv(ps,R.frame);}
+   rprof::mark(rprof::kShader);
+-  if (!ps || !ps->ready()) {
++  if (!ps || (!ps->ready() && !ps->deferred)) {
+     if (trace) {
+       LOG("[vk] frame=%llu draw=%llu unavailable-ps vs=%s ps=%s", frame, drawId,
+           vs ? (vs->ready() ? "ready" : vs->error.c_str()) : "unbound",
+@@ -2819,7 +2853,7 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
+     }
+     return skipped("pixel-shader-unavailable");
+   }
+-  if (!vs || !vs->ready() || !ps->ready())
++  if (!vs || (!vs->ready() && !vs->deferred) || (!ps->ready() && !ps->deferred))
+     throw std::runtime_error("Vulkan shader translation failed: " +
+                              (vs && !vs->ready() ? vs->error
+                                                  : ps->error));
+@@ -3033,7 +3067,7 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
+   for (const auto* color : colors) intersect(color);
+   intersect(depth);
+   rprof::mark(rprof::kTargets);
+-  auto &p = pipeline(r, vs, ps, fs, topology, colors, depth, gs);
++  auto &p = pipeline(r, vs, ps, fs, topology, colors, depth, gs, allowDefer);
+   rprof::mark(rprof::kPipeline);
+   if (!p.pipeline)
+     return skipped("no-pipeline");  // the driver could not build it (logged once in pipeline())
+diff --git a/runtime/src/gfx/vulkan/shaders.cpp b/runtime/src/gfx/vulkan/shaders.cpp
+index 2b12be2..c0bb96c 100644
+--- a/runtime/src/gfx/vulkan/shaders.cpp
++++ b/runtime/src/gfx/vulkan/shaders.cpp
+@@ -1,3 +1,4 @@
++#include "../../yww_perf.h"
+ // Real Latte microcode -> Cemu GLSL -> SPIR-V for the Vulkan backend.
+ #include "runtime.h"
+ #include "write_watch.h"
+@@ -83,7 +84,7 @@ uint64_t hash_bytes(const void* bytes, size_t size, uint64_t hash = 0x9E3779B97F
+ // Bump this compile recipe whenever compilation options/defaults change.
+ constexpr char cacheRecipe[] = "WWVKSC02:glsl450:vk1.1:spv1.3:noopt:resources1:"
+     GLSLANG_VERSION_FLAVOR;
+-constexpr size_t maxCacheBytes = 128u * 1024u * 1024u;
++constexpr size_t maxCacheBytes = 256u * 1024u * 1024u;
+ constexpr size_t maxSourceBytes = 4u * 1024u * 1024u;
+ constexpr size_t maxSpirvWords = 1024u * 1024u;
+ constexpr size_t maxCacheEntries = 65536;
+@@ -961,6 +962,7 @@ Shader* publish_shader(std::unique_ptr<PreparedShader> owned, const uint32_t* re
+         assign_pipeline_id(shader);
+         shadersByOutput.emplace(shader->key, shader);
+     }
++    if (owned && shader->deferred) accept_spirv(shader,owned->spirv,0);
+     if (shader->ready()) preparedVariants.emplace(linkage, PreparedVariant{use, key, shader});
+     return shader;
+ }
+@@ -973,7 +975,7 @@ static void admit_prepared(Shader* shader, uint64_t frame) {
+ }
+ 
+ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, uint64_t fsKey,
+-                  uint64_t frame, uint64_t stateGeneration) {
++                  uint64_t frame, uint64_t stateGeneration, bool allowDefer) {
+     ++stats.lookups;
+     auto& last = lastShaders[vertex ? 0 : 1];
+     uint32_t primitive = regs[REGADDR::VGT_PRIMITIVE_TYPE] & 0x3F;
+@@ -1042,6 +1044,7 @@ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, ui
+         std::chrono::steady_clock::time_point start;
+         ~CompileTimer() {
+             ++stats.compiles;
++            if (yperf::active) yperf::elapsed(yperf::Shader,std::chrono::steady_clock::now()-start);
+             stats.compileNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                 std::chrono::steady_clock::now() - start).count();
+         }
+@@ -1095,9 +1098,15 @@ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, ui
+         if(cached->second.fromDisk) ++stats.diskHits;
+         else ++stats.spirvReuseHits;
+     } else {
++        if (allowDefer && shader->dec && shader->error.empty() && shader->mapping.tfStorageBindingPoint<0) {
++            shader->deferred=true;
++            shader->pipelineId=shader->key;
++            return shader;
++        }
+         auto compileStart=std::chrono::steady_clock::now();
+         shader->spirv = compile_glsl(shader->glsl, vertex, &shader->error);
+         ++stats.spirvCompiles;
++        if (yperf::active) yperf::add(yperf::Shaders,1);
+         stats.spirvCompileNs+=std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::steady_clock::now()-compileStart).count();
+         remember_spirv(shader, frame);
+@@ -1107,6 +1116,22 @@ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, ui
+     return shader;
+ }
+ 
++// The render thread alone installs SPIR-V. Keep the ID used to queue the pipeline.
++void accept_spirv(Shader* shader,const std::vector<uint32_t>& words,uint64_t frame) {
++    if (!shader || !shader->deferred || words.empty()) return;
++    shader->spirv=words;
++    shader->deferred=false;
++    remember_spirv(shader,frame);
++    ++stats.spirvCompiles;
++}
++void require_spirv(Shader* shader,uint64_t frame) {
++    if (!shader || !shader->deferred) return;
++    auto words=compile_glsl(shader->glsl,shader->vertex,&shader->error);
++    if (words.empty()) throw std::runtime_error("synchronous shader fallback: "+shader->error);
++    accept_spirv(shader,words,frame);
++    if(yperf::active)yperf::add(yperf::Shaders,1);
++}
++
+ namespace {
+ using DiskSnapshot = std::vector<std::pair<uint64_t,std::shared_ptr<const DiskShader>>>;
+ struct DiskSaveResult { uint64_t revision=0, bytes=0, ns=0; bool saved=false; };
+@@ -1203,7 +1228,7 @@ void checkpoint_shader_cache(uint64_t frame) {
+     finish_disk_save(false);
+     if(diskSaveJob.valid() || !diskDirty || diskPath.empty() || diskChangedFrame==~uint64_t{0} ||
+        frame<diskChangedFrame || frame-diskChangedFrame<120 ||
+-       frame<diskAttemptFrame || frame-diskAttemptFrame<120) return;
++       frame<diskAttemptFrame || frame-diskAttemptFrame<600) return;
+     diskAttemptFrame=frame;
+     try {
+         auto snapshot=snapshot_disk_shaders();
+diff --git a/runtime/src/gfx/vulkan/shaders.h b/runtime/src/gfx/vulkan/shaders.h
+index e83e4dc..232645a 100644
+--- a/runtime/src/gfx/vulkan/shaders.h
++++ b/runtime/src/gfx/vulkan/shaders.h
+@@ -24,6 +24,7 @@ DescriptorRankPlan make_descriptor_rank_plan(const LatteDecompilerShaderResource
+ struct Shader {
+     uint64_t key = 0;
+     uint64_t pipelineId = 0;  // equal for shaders with identical SPIR-V and resource mapping
++    bool deferred = false;
+     bool pendingUse = false;
+     bool geometry = false;
+     bool vertex = false;
+@@ -60,7 +61,9 @@ void select_renderer();
+ // it keeps immediate revalidation for standalone callers and shader tools.
+ LatteFetchShader* get_fetch_shader(const uint32_t* regs, uint64_t* keyOut, uint64_t frame = ~uint64_t{0});
+ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetchShader, uint64_t fsKey,
+-    uint64_t frame = ~uint64_t{0}, uint64_t stateGeneration = ~uint64_t{0});
++    uint64_t frame = ~uint64_t{0}, uint64_t stateGeneration = ~uint64_t{0}, bool allowDefer = false);
++void accept_spirv(Shader*,const std::vector<uint32_t>&,uint64_t);
++void require_spirv(Shader*,uint64_t);
+ // Generation must advance for every shader-relevant register write (every register the key
+ // reads must be covered by gx2's shader_irrelevant()/vulkan_shader_key_mask()). Primitive
+ // mode is checked separately because draw submission writes it directly.
+diff --git a/runtime/src/gfx/vulkan/smoke.cpp b/runtime/src/gfx/vulkan/smoke.cpp
+index aa8e65e..1943f5a 100644
+--- a/runtime/src/gfx/vulkan/smoke.cpp
++++ b/runtime/src/gfx/vulkan/smoke.cpp
+@@ -1423,6 +1423,14 @@ int renderer_smoke_test() {
+   }
+   if (std::getenv("WWHD_SMOKE_SCAN_DUMPS")) { scan_dump_check(); return 0; }
+   user_surface_check();
++  {
++    auto cb = scan_fixture(64,36);
++    auto* view = reinterpret_cast<GX2::GX2ColorBuffer*>(mem::ptr(cb));
++    view->surface.swizzle = 0xD0000;
++    auto* tv = surface_from_color_buffer(cb);
++    require(tv && tv->swizzle == 0xD0000, "scan descriptor lost surface swizzle");
++    fprintf(stderr,"[renderer smoke] scan surface swizzle passed\n");
++  }
+   compact_fetch_layout_check();
+   upload_arena_check();asynchronous_submission_check();buffer_cache_check();set_res_scale(1);latch_res_scale();
+   {
+diff --git a/runtime/src/gfx/vulkan/surfaces.cpp b/runtime/src/gfx/vulkan/surfaces.cpp
+index 2dd03d9..30b352e 100644
+--- a/runtime/src/gfx/vulkan/surfaces.cpp
++++ b/runtime/src/gfx/vulkan/surfaces.cpp
+@@ -1,3 +1,4 @@
++#include "../../yww_perf.h"
+ #include "mods/cemu_pack.h"
+ // Guest surfaces backed by Vulkan images. LatteAddrLib supplies guest tiling geometry.
+ #include "interval_index.h"
+@@ -246,6 +247,9 @@ Surface* surface_from_color_buffer(uint32_t addr, uint32_t* firstSlice, uint32_t
+     d.pitch = cb->surface.pitch;
+     d.format = (uint32_t)cb->surface.format.value();
+     d.tileMode = (uint32_t)cb->surface.tileMode.value();
++    // A scan-out descriptor must match GX2CopySurface's layout even on the
++    // first frame, before the destination is marked as GPU-written.
++    d.swizzle = cb->surface.swizzle;
+     return find_or_create_surface(d, true);
+ }
+ 
+@@ -1153,6 +1157,7 @@ void upload_surface(Surface* s) {
+         uint32_t base=mip_base(s,level);
+         ranges[level]={base,uint32_t(std::min<uint64_t>(guest_span(s,level),0x100000000ull-base))};
+     }
++    yperf::Timer watch(yperf::Upload);
+     s->dataSize=ranges[0].second;
+     bool full = s->dirty || !s->watched;
+     if (wwatch::active()) {
+@@ -1266,6 +1271,12 @@ bool clear_color_as_depth(const uint32_t* regs) {
+     // Use the regular Vulkan clear so the write and its aliases are tracked.
+     float rgba[4];
+     std::memcpy(rgba, regs + mmSQ_ALU_CONSTANT0_0, sizeof rgba);
++    // Resolve exact UNORM8 midpoints before the driver packs the clear.
++    // Some NVIDIA drivers map 0.5 to 127, while GX2 expects 128 here.
++    for (float& v : rgba) {
++        if (v > 0.f && v < 1.f)
++            v = float(std::nearbyint(double(v) * 255.0) / 255.0);
++    }
+     clear_color_range(color, 0, 1, rgba);
+     return true;
+ }
+diff --git a/runtime/src/gfx/vulkan/warmup.inc b/runtime/src/gfx/vulkan/warmup.inc
+index 1c413dc..cc29822 100644
+--- a/runtime/src/gfx/vulkan/warmup.inc
++++ b/runtime/src/gfx/vulkan/warmup.inc
+@@ -102,7 +102,7 @@ struct Job {
+   Registers regs;
+   LatteFetchShader fetch{};
+   std::vector<LatteParsedFetchShaderAttribute> attrs;
+-  Surface targets[3]{};
++  Surface targets[9]{};
+   std::array<Surface*, 8> colors{};
+   Surface* depth = nullptr;
+   VkPrimitiveTopology topology;
+@@ -219,7 +219,7 @@ struct Batch {
+   Sources data;
+   Registers regs{};
+   size_t next = 0, delta = 0, published = 0;
+-  std::array<Slot, 3> slots;
++  std::array<Slot, 4> slots;
+ 
+   bool step() {
+     using namespace std::chrono_literals;
+@@ -266,7 +266,7 @@ void stop() {
+   batch.reset();
+ }
+ void tick() try {
+-  if (finished || R.frame < 165) return;
++  if (finished || R.frame < (yperf::smooth ? 24u : 165u)) return;
+   if (!batch) {
+     const char* name = getenv("WWHD_RPX");
+     const char* enabled = getenv("WWHD_VK_PREWARM");
+@@ -280,3 +280,121 @@ void tick() try {
+   stop();
+ }
+ } // namespace warmup
++
++
++// Demand compilation for YWW. The render thread owns all guest pointers and
++// caches. Workers use a deep copy of the state and publish on a later swap.
++namespace demand {
++struct Request {
++  PipelineKey key;
++  vk::Shader *vertex, *pixel; // render-thread-only references
++  uint64_t frame;
++  std::unique_ptr<warmup::Job> job;
++};
++struct Active {
++  warmup::Slot slot;
++  std::unique_ptr<Request> request;
++};
++struct Pool {
++  std::array<Active,4> workers;
++  std::vector<std::unique_ptr<Request>> waiting;
++  std::unordered_set<PipelineKey,PipelineKeyHash> pending, failed;
++  uint64_t issued=0, completed=0, missed=0, longest=0;
++  void submit() {
++    for (auto& w:workers) {
++      if(waiting.empty())break;
++      if(w.request)continue;
++      w.request=std::move(waiting.front());
++      waiting.erase(waiting.begin());
++      w.slot.start(std::move(w.request->job));
++    }
++  }
++  void publish() {
++    for(auto& w:workers) {
++      if(!w.request || w.slot.busy())continue;
++      auto& req=*w.request;
++      auto& j=*w.slot.job;
++      if(j.result.pipeline) {
++        vk::accept_spirv(req.vertex,j.vs->spirv,R.frame);
++        vk::accept_spirv(req.pixel,j.ps->spirv,R.frame);
++        if(pipelines.try_emplace(req.key,std::move(j.result)).second) {
++          j.result={};
++          ++R.pipelineCreates;
++          R.pipelineCacheDirty=true;
++          R.pipelineCacheChangedFrame=R.frame;
++        }
++        ++completed;
++        longest=std::max<uint64_t>(longest,R.frame-req.frame);
++        if(yperf::active)yperf::add(yperf::Ready,1);
++      } else {
++        failed.insert(req.key);
++        LOG("[async] worker failed; retrying this pipeline synchronously on next use");
++      }
++      pending.erase(req.key);
++      w.slot.job.reset();w.request.reset();
++    }
++    submit();
++  }
++};
++std::unique_ptr<Pool> pool;
++Pipeline pendingDraw;
++void tick() {
++  if(pool && !pool->pending.empty())pool->publish();
++}
++void finish() {
++  if(!pool)return;
++  while(!pool->pending.empty()) {
++    pool->publish();
++    if(!pool->pending.empty())std::this_thread::sleep_for(std::chrono::milliseconds(1));
++  }
++  LOG("[async] queued %llu, completed %llu, fallback %zu, deferred draws %llu, longest %llu frames",
++      (unsigned long long)pool->issued,(unsigned long long)pool->completed,pool->failed.size(),
++      (unsigned long long)pool->missed,(unsigned long long)pool->longest);
++  pool.reset();
++}
++Pipeline& defer() {
++  ++pool->missed;
++  if(yperf::active)yperf::add(yperf::Deferred,1);
++  return pendingDraw;
++}
++bool enqueue(const PipelineKey& key,const uint32_t* r,vk::Shader* vs,vk::Shader* ps,
++             LatteFetchShader* fs,VkPrimitiveTopology topology,
++             const std::array<Surface*,8>& colors,Surface* depth) {
++  if(!pool)pool=std::make_unique<Pool>();
++  if(pool->pending.size()>=64 || pool->failed.count(key))return false;
++  auto item=std::make_unique<Request>();
++  item->key=key;item->vertex=vs;item->pixel=ps;item->frame=R.frame;
++  item->job=std::make_unique<warmup::Job>();
++  auto& j=*item->job;
++  std::copy_n(r,gx2::kNumRegs,j.regs.begin());
++  j.topology=topology;
++  j.fetch.bufferGroups=fs->bufferGroups;
++  size_t count=0;
++  for(auto& g:j.fetch.bufferGroups)count+=g.attribCount;
++  j.attrs.reserve(count);
++  for(auto& g:j.fetch.bufferGroups) {
++    if(!g.attribCount)continue;
++    auto pos=j.attrs.size();
++    j.attrs.insert(j.attrs.end(),g.attrib,g.attrib+g.attribCount);
++    g.attrib=j.attrs.data()+pos;
++  }
++  for(size_t i=0;i<colors.size();++i)
++    if(colors[i])(j.colors[i]=&j.targets[i])->fmt=colors[i]->fmt;
++  if(depth)(j.depth=&j.targets[8])->fmt=depth->fmt;
++  auto copy=[](vk::Shader* original) {
++    auto stage=std::make_unique<vk::PreparedShader>();
++    stage->vertex=original->vertex;
++    stage->mapping=original->mapping;
++    if(original->spirv.empty())stage->glsl=original->glsl;
++    else stage->spirv=original->spirv;
++    return stage;
++  };
++  j.vs=copy(vs);j.ps=copy(ps);
++  pool->waiting.push_back(std::move(item));
++  pool->pending.insert(key);
++  ++pool->issued;
++  if(yperf::active)yperf::add(yperf::Queued,1);
++  pool->submit();
++  return true;
++}
++} // namespace demand
+diff --git a/runtime/src/gx2/gx2_core.cpp b/runtime/src/gx2/gx2_core.cpp
+index fd3b714..662a37a 100644
+--- a/runtime/src/gx2/gx2_core.cpp
++++ b/runtime/src/gx2/gx2_core.cpp
+@@ -1,3 +1,4 @@
++#include "../yww_perf.h"
+ #include "../platform/host.h"
+ #ifdef __APPLE__
+ #include <pthread/qos.h>
+@@ -392,6 +393,7 @@ static void render_sync(int site = kSyncShutdown) {
+         ~Done() {
+             const auto waited = std::chrono::steady_clock::now() - t;
+             sync_stat(site, waited);
++            if (yperf::active) yperf::elapsed(yperf::Sync,waited);
+             if (rprof::enabled())
+                 rprof::add_sync(site == kSyncDrawDone ? rprof::kSyncDrawDone : site == kSyncCopySurface ? rprof::kSyncCopySurface
+                                 : site == kSyncFlip || site == kSyncVsyncFlip ? rprof::kSyncFlip : rprof::kSyncOther,
+@@ -961,13 +963,15 @@ HLE(gx2, GX2BeginDisplayListEx) {
+     t_rec.start = t_rec.pos = arg(c, 0);
+     t_rec.end = arg(c, 0) + arg(c, 1);
+     static int traced = 0;
+-    if (getenv("WWHD_GX2_DL_TRACE") && traced++ < 10)
++    static const bool trace_dl = getenv("WWHD_GX2_DL_TRACE") != nullptr;
++    if (trace_dl && traced++ < 10)
+         LOG("[gx2] DL begin %08X (%u bytes)", t_rec.start, arg(c, 1));
+ }
+ HLE(gx2, GX2EndDisplayList) {
+     uint32 size = t_rec.pos - t_rec.start;
+     static int traced = 0;
+-    if (getenv("WWHD_GX2_DL_TRACE") && traced++ < 10)
++    static const bool trace_dl = getenv("WWHD_GX2_DL_TRACE") != nullptr;
++    if (trace_dl && traced++ < 10)
+         LOG("[gx2] DL end %08X: %u words, %u bytes", t_rec.start, size / 4, size);
+     t_rec = Recording{};
+     ret(c, size);
+@@ -978,7 +982,8 @@ HLE(gx2, GX2EndDisplayList) {
+ HLE(gx2, GX2CopyDisplayList) {
+     uint32_t src = arg(c, 0), bytes = arg(c, 1);
+     static int traced = 0;
+-    if (getenv("WWHD_GX2_DL_TRACE") && traced++ < 10)
++    static const bool trace_dl = getenv("WWHD_GX2_DL_TRACE") != nullptr;
++    if (trace_dl && traced++ < 10)
+         LOG("[gx2] DL copy %08X (%u bytes) -> %08X", src, bytes, t_rec.start);
+     if (!bytes) return;
+     if (!src || src + bytes < src) {  // null or 32-bit overflow
+@@ -1039,7 +1044,8 @@ HLE(gx2, GX2GetCurrentDisplayList) {
+ }
+ HLE(gx2, GX2CallDisplayList) {
+     static int traced = 0;
+-    if (getenv("WWHD_GX2_DL_TRACE") && traced++ < 10)
++    static const bool trace_dl = getenv("WWHD_GX2_DL_TRACE") != nullptr;
++    if (trace_dl && traced++ < 10)
+         LOG("[gx2] DL call %08X (%u bytes)", arg(c, 0), arg(c, 1));
+     trace_dl_word(DlStage::Call, arg(c, 0), arg(c, 1), c->lr, t_rec.start, t_rec.pos);
+     emit(OP_CALL, {arg(c, 0), arg(c, 1)});
+@@ -1162,13 +1168,23 @@ HLE(gx2, GX2DrawDone) {
+ }
+ // Reserve before enqueueing, including when several guest cores swap. Waiting
+ // for a single vblank is insufficient when the renderer is multiple frames late.
+-static uint64_t reserve_flip() {
++static bool pace_after_submit() {
++    static const bool on = [] {
++        const char* v = getenv("YWW_LOW_LATENCY");
++        const bool enabled = render::vulkan() && (!v || *v != '0');
++        LOG("[input] frame pacing: %s", enabled ? "after submit" : "before submit");
++        return enabled;
++    }();
++    return on;
++}
++static uint64_t reserve_flip(bool reserve = true) {
+     for (;;) {
+         uint64_t due, swap;
+         {
+             std::lock_guard<std::mutex> lk(g_flip_mutex);
+             update_flips();
+             if (uncapped_benchmark() || g_pending_flips.size() < 2) {
++                if (!reserve) return 0;
+                 g_pending_flips.push_back({vsync_index(), ++g_swap_count});
+                 return g_swap_count;
+             }
+@@ -1206,12 +1222,23 @@ HLE(gx2, GX2SwapScanBuffers) {
+         }
+         LOG("%s", buf);
+     }
+-    const uint64_t swapNumber = reserve_flip();
++    const uint64_t swapNumber = [] {
++        yperf::Timer reserve_timer(yperf::Reserve);
++        return reserve_flip();
++    }();
+     float a = aspect::on_swap();  // aspect ratio of the next frame (game projections, render targets)
+     uint32 ab;
+     memcpy(&ab, &a, 4);
+     interp::step_done();
+     emit_host(OP_SWAP, {ab, 0u});  // 0: a new logic step (render-thread profiler; no hold passes at 30 fps)
++    yperf::sample(swapNumber, g_stat_draws.load(std::memory_order_relaxed));
++    // Let the render thread consume this frame immediately. Wait for room
++    // before the guest samples the next input instead of holding a finished
++    // frame. Always recheck when reserving; other guest cores can also swap.
++    if (pace_after_submit() && !uncapped_benchmark()) {
++        yperf::Timer pacing(yperf::Pacing);
++        reserve_flip(false);
++    }
+     // debug: WWHD_LOG_SLOW_SWAP=ms logs swaps that came more than ms after the previous one
+     static const double slow_ms = getenv("WWHD_LOG_SLOW_SWAP") ? atof(getenv("WWHD_LOG_SLOW_SWAP")) : 0;
+     if (slow_ms > 0) {
+@@ -1246,7 +1273,8 @@ bool swap_backpressure_test() {
+         }
+     });
+     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+-    while (issued < 2 && std::chrono::steady_clock::now() < deadline)
++    const unsigned returned = pace_after_submit() ? 1u : 2u;
++    while (issued < returned && std::chrono::steady_clock::now() < deadline)
+         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+     std::this_thread::sleep_for(std::chrono::milliseconds(70));
+     size_t depth;
+@@ -1254,7 +1282,7 @@ bool swap_backpressure_test() {
+         std::lock_guard<std::mutex> lk(g_flip_mutex);
+         depth = g_pending_flips.size();
+     }
+-    const bool bounded = issued == 2 && depth == 2 && render::frames_completed() == 0;
++    const bool bounded = issued == returned && depth == 2 && render::frames_completed() == 0;
+     stall.unlock();
+     producer.join();
+     render_sync();
+diff --git a/runtime/src/hle/fs.cpp b/runtime/src/hle/fs.cpp
+index c3dc924..2f5bd37 100644
+--- a/runtime/src/hle/fs.cpp
++++ b/runtime/src/hle/fs.cpp
+@@ -1,3 +1,4 @@
++#include "../yww_perf.h"
+ // coreinit FS and nn_save: map Wii U volume paths onto host directories.
+ //   /vol/content/...  -> <game>/content/...
+ //   /vol/code/...     -> <game>/code/...
+@@ -40,7 +41,7 @@ enum FSStatus : int32_t {
+     FS_ACCESS_ERROR = -10,
+ };
+ 
+-struct OpenFile {
++struct GuestOpenFile {
+     FILE* f;
+     std::string path;  // guest path
+     std::string mode;
+@@ -55,7 +56,7 @@ struct OpenDir {
+ };
+ 
+ std::mutex g_fs_mutex;
+-std::unordered_map<uint32_t, OpenFile> g_files;
++std::unordered_map<uint32_t, GuestOpenFile> g_files;
+ std::unordered_map<uint32_t, OpenDir> g_dirs;
+ uint32_t g_next_handle = 1;
+ 
+@@ -164,7 +165,22 @@ std::string host_path(const std::string& guest) {
+ std::string read_path(const std::string& guest,const std::string& mode="rb") {
+     auto override=mods::content::replacement(guest,mode);
+     if(!override.empty())if(const char* trace=std::getenv("WWHD_TEST_CONTENT_TRACE");trace&&std::string(trace)=="1")LOG("[content-mod] read %s -> %s",guest.c_str(),override.c_str());
+-    return override.empty()?host_path(guest):override;
++    if (!override.empty()) return override;
++    // Local read-only locale overlay. Only substitute existing files.
++    static const std::string locale = [] {
++        const char* path = std::getenv("YWW_LOCALE_DIR");
++        return std::string(path ? path : "");
++    }();
++    if (!locale.empty() && !mode.empty() && mode.front()=='r' && mode.find('+')==std::string::npos &&
++        guest.starts_with("/vol/content/") && guest.find("..")==std::string::npos) {
++        const auto local=locale+guest.substr(4);
++        std::error_code ec;
++        if(std::filesystem::is_regular_file(local,ec)) {
++            if (std::getenv("WWHD_FS_TRACE")) LOG("[zh-CN] %s",guest.c_str());
++            return local;
++        }
++    }
++    return host_path(guest);
+ }
+ 
+ void make_parent_dirs(const std::string& path) {
+@@ -196,7 +212,7 @@ static bool sync_save(FILE* f) {
+ #endif
+ }
+ 
+-static bool finish_file(OpenFile& file, bool commit) {
++static bool finish_file(GuestOpenFile& file, bool commit) {
+     const bool staged = !file.pending.empty();
+     bool ok = !file.failed;
+     if (staged && commit)
+@@ -221,7 +237,7 @@ static bool finish_file(OpenFile& file, bool commit) {
+ }
+ 
+ // Caller holds g_fs_mutex. Never truncate the existing file on open.
+-static int32_t prepare_file(OpenFile& file, const std::string& hp, const std::string& mode) {
++static int32_t prepare_file(GuestOpenFile& file, const std::string& hp, const std::string& mode) {
+     if (mode.empty()) return FS_ACCESS_ERROR;
+     if (!file.path.starts_with("/vol/save/") || mode.find_first_of("wa+") == std::string::npos) {
+         file.f = fopen(hp.c_str(), mode.c_str());
+@@ -265,6 +281,7 @@ static int32_t prepare_file(OpenFile& file, const std::string& hp, const std::st
+ }
+ 
+ int32_t open_file(Cpu* c, const char* api, const std::string& gpath, const std::string& mode, uint32_t out_handle) {
++    yperf::Timer open_timer(yperf::Io);
+     if (gpath.empty()) {
+         if (trace_fs()) LOG("[fs] %s thread=%08X lr=%08X block=%08X empty resolved path result=%d",
+                             api, threads::current_thread(), c->lr, arg(c, 1), FS_NOT_FOUND);
+@@ -279,7 +296,7 @@ int32_t open_file(Cpu* c, const char* api, const std::string& gpath, const std::
+     int error;
+     {
+         std::lock_guard<std::mutex> lk(g_fs_mutex);
+-        OpenFile opened{nullptr, gpath, m, {}, {}};
++        GuestOpenFile opened{nullptr, gpath, m, {}, {}};
+         status = prepare_file(opened, hp, m);
+         error = status == FS_OK ? 0 : errno;
+         if (status == FS_OK) {
+@@ -372,6 +389,7 @@ static int32_t read_file(uint32_t dst, uint32_t size, uint32_t count, uint32_t h
+     if (size == 0 || count == 0) return 0;
+     size_t n;
+     {
++        yperf::Timer read_timer(yperf::Io);
+         BlockingScope b;  // the calling thread waits for the disc; others on its core run
+         std::lock_guard<std::mutex> lk(g_fs_mutex);
+         FILE* f = file_locked(handle);
+@@ -381,6 +399,7 @@ static int32_t read_file(uint32_t dst, uint32_t size, uint32_t count, uint32_t h
+         // (EFAULT) instead of faulting into the write tracker (write_watch.h)
+         wwatch::HostWrite w(dst, (uint32_t)std::min<uint64_t>((uint64_t)size * count, 0x100000000ull - dst));
+         n = fread(mem::ptr(dst), 1, (size_t)size * count, f);
++        if (yperf::active) yperf::add(yperf::ReadBytes,n);
+     }
+     return (int32_t)(n / size);
+ }
+@@ -517,7 +536,15 @@ HLE(coreinit, FSRewindDir) {
+     std::lock_guard<std::mutex> lk(g_fs_mutex);
+     auto it = g_dirs.find(arg(c, 2));
+     if (it == g_dirs.end()) { ret(c, FS_NOT_DIR); return; }
++#ifdef _WIN32
++    // Windows uses a single-pass filesystem iterator. Keep the old handle if reopening fails.
++    auto* fresh = opendir(it->second.path.c_str());
++    if (!fresh) { ret(c, FS_ACCESS_ERROR); return; }
++    closedir(it->second.d);
++    it->second.d = fresh;
++#else
+     rewinddir(it->second.d);
++#endif
+     it->second.read = 0;
+     ret(c, FS_OK);
+ }
+@@ -623,7 +650,7 @@ void fs_ss_save(ss::Writer& w) {
+     std::sort(keys.begin(), keys.end());
+     w.u32((uint32_t)keys.size());
+     for (uint32_t h : keys) {
+-        OpenFile& f = g_files[h];
++        GuestOpenFile& f = g_files[h];
+         w.u32(h);
+         w.str(f.path);
+         w.str(f.mode);
+@@ -662,7 +689,7 @@ void fs_ss_load(ss::Reader& r) {
+         uint64_t pos = r.u64();
+         // reopening must not truncate or create: writers continue in update mode
+         std::string m = mode.find_first_of("wa+") != std::string::npos ? "r+b" : "rb";
+-        OpenFile reopened{nullptr, gp, m, {}, {}};
++        GuestOpenFile reopened{nullptr, gp, m, {}, {}};
+         if (prepare_file(reopened, read_path(gp,m), m) != FS_OK) {
+             LOG("[savestate] cannot reopen %s", gp.c_str());
+             continue;
+diff --git a/runtime/src/hle/mp_tasks.cpp b/runtime/src/hle/mp_tasks.cpp
+index 2bc4847..adbcb45 100644
+--- a/runtime/src/hle/mp_tasks.cpp
++++ b/runtime/src/hle/mp_tasks.cpp
+@@ -1,6 +1,8 @@
++#include "../yww_perf.h"
+ #include "../runtime.h"
+ #include <algorithm>
+ #include <chrono>
++#include <condition_variable>
+ #include <exception>
+ #include <mutex>
+ #include <thread>
+@@ -9,6 +11,13 @@
+ // All queue transitions use one process-wide mutex. This avoids resetting the
+ // guest spin lock while a worker dequeues or completes a task (known YWW race).
+ static std::mutex g_mp_queue_mutex;
++static std::condition_variable g_mp_changed;
++// Called with the queue mutex held. Wake workers immediately, independent of
++// the Windows timer quantum, including when the TV window is occluded.
++static void mp_state(uint32_t q, uint32_t state) {
++    st32(q + 4, state);
++    g_mp_changed.notify_all();
++}
+ static constexpr uint32_t MP_Q_INIT = 1, MP_Q_READY = 2, MP_Q_STOPPING = 4,
+                           MP_Q_STOPPED = 8, MP_Q_FINISHED = 16;
+ static constexpr uint32_t MP_T_INIT = 1, MP_T_READY = 2, MP_T_RUNNING = 4,
+@@ -71,15 +80,16 @@ static bool mp_execute_task(Cpu* c, uint32_t t, uint32_t from_queue = 0) {
+         if (mp_valid_queue(q) && ld32(t + 4) == q) {
+             const uint32_t running = ld32(q + 0x10);
+             if (running) st32(q + 0x10, running - 1);
++            if (running == 1) g_mp_changed.notify_all();
+             if (completed) st32(q + 0x18, ld32(q + 0x18) + 1);
+             else {
+                 st32(q + 0x0C, ld32(q + 0x0C) + 1);
+                 st32(q + 0x24, 0);
+             }
+             if (ld32(q + 4) == MP_Q_STOPPING && ld32(q + 0x10) == 0)
+-                st32(q + 4, MP_Q_STOPPED);
++                mp_state(q, MP_Q_STOPPED);
+             if (completed && ld32(q + 0x08) == ld32(q + 0x18))
+-                st32(q + 4, MP_Q_FINISHED);
++                mp_state(q, MP_Q_FINISHED);
+         }
+     }
+     if (task_error) std::rethrow_exception(task_error);
+@@ -92,7 +102,7 @@ HLE(coreinit, MPInitTaskQ) {
+     if (!q) fatal("[mp] MPInitTaskQ(NULL)");
+     memset(mem::ptr(q), 0, 0x50);
+     st32(q, q);
+-    st32(q + 4, MP_Q_INIT);
++    mp_state(q, MP_Q_INIT);
+     st32(q + 0x38, arg(c, 1));
+     st32(q + 0x3C, arg(c, 2));
+ }
+@@ -103,7 +113,7 @@ HLE(coreinit, MPStartTaskQ) {
+     if (ok) {
+         // A guest may have explicitly dequeued tasks before MPStopTaskQ.
+         if (ld32(q + 4) == MP_Q_STOPPED) st32(q + 0x24, 0);
+-        st32(q + 4, MP_Q_READY);
++        mp_state(q, MP_Q_READY);
+     }
+     ret(c, ok ? 1 : 0);
+ }
+@@ -142,7 +152,7 @@ HLE(coreinit, MPEnqueTask) {
+     st32(q + 0x30, end + 1);
+     st32(q + 8, ld32(q + 8) + 1);
+     st32(q + 0x0C, ld32(q + 0x0C) + 1);
+-    if (state == MP_Q_FINISHED) st32(q + 4, MP_Q_READY);
++    if (state == MP_Q_FINISHED) mp_state(q, MP_Q_READY);
+     ret(c, 1);
+ }
+ HLE(coreinit, MPDequeTask) { ret(c, mp_take_task(arg(c, 0))); }
+@@ -193,10 +203,11 @@ HLE(coreinit, MPStopTaskQ) {
+     const uint32_t q = arg(c, 0);
+     std::lock_guard<std::mutex> lk(g_mp_queue_mutex);
+     const bool ok = mp_valid_queue(q) && ld32(q + 4) == MP_Q_READY;
+-    if (ok) st32(q + 4, ld32(q + 0x10) ? MP_Q_STOPPING : MP_Q_STOPPED);
++    if (ok) mp_state(q, ld32(q + 0x10) ? MP_Q_STOPPING : MP_Q_STOPPED);
+     ret(c, ok ? 1 : 0);
+ }
+ HLE(coreinit, MPWaitTaskQ) {
++    yperf::Timer task_timer(yperf::Task, yperf::main_guest);
+     const uint32_t q = arg(c, 0), mask = arg(c, 1);
+     if (!mask) { ret(c, 0); return; }
+     for (;;) {
+@@ -206,7 +217,10 @@ HLE(coreinit, MPWaitTaskQ) {
+             if (ld32(q + 4) & mask) { ret(c, 1); return; }
+         }
+         BlockingScope wait;
+-        std::this_thread::sleep_for(std::chrono::microseconds(50));
++        std::unique_lock<std::mutex> lk(g_mp_queue_mutex);
++        g_mp_changed.wait_for(lk, std::chrono::milliseconds(10), [&] {
++            return !mp_valid_queue(q) || (ld32(q + 4) & mask);
++        });
+     }
+ }
+ HLE(coreinit, MPTermTaskQ) {
+@@ -215,7 +229,7 @@ HLE(coreinit, MPTermTaskQ) {
+         std::lock_guard<std::mutex> lk(g_mp_queue_mutex);
+         if (!mp_valid_queue(q)) { ret(c, 0); return; }
+         if (ld32(q + 4) == MP_Q_READY)
+-            st32(q + 4, ld32(q + 0x10) ? MP_Q_STOPPING : MP_Q_STOPPED);
++            mp_state(q, ld32(q + 0x10) ? MP_Q_STOPPING : MP_Q_STOPPED);
+     }
+     for (;;) {
+         {
+@@ -224,6 +238,9 @@ HLE(coreinit, MPTermTaskQ) {
+             if (ld32(q + 0x10) == 0) { ret(c, 1); return; }
+         }
+         BlockingScope wait;
+-        std::this_thread::sleep_for(std::chrono::microseconds(50));
++        std::unique_lock<std::mutex> lk(g_mp_queue_mutex);
++        g_mp_changed.wait_for(lk, std::chrono::milliseconds(10), [&] {
++            return !mp_valid_queue(q) || (ld32(q + 0x10) == 0);
++        });
+     }
+ }
+diff --git a/runtime/src/hle/padscore.cpp b/runtime/src/hle/padscore.cpp
+index 0cd07bc..1007d7c 100644
+--- a/runtime/src/hle/padscore.cpp
++++ b/runtime/src/hle/padscore.cpp
+@@ -1,6 +1,7 @@
+ // padscore: Wii Remote / Pro Controller (WPAD, KPAD). Only a Pro Controller on channel 0 exists,
+ // and only while the keyboard/host controllers are set to act as one (Input menu). Struct layouts
+ // and constants follow Cemu's padscore.
++#include "../yww_perf.h"
+ #include "../crashrec.h"
+ #include "../runtime.h"
+ #include "../input.h"
+@@ -78,6 +79,7 @@ HLE(padscore, KPADReadEx) {
+         return;
+     }
+     static uint32_t last = 0;
++    yperf::record_input();
+     input::PadState p = crashrec::read(1);  // crash recovery records/replays it
+     motion::right_stick(p.rx, p.ry);  // the Pro Controller's stick decides gyro use too (motion.h)
+     uint32_t hold = pro_buttons(p.buttons);
+diff --git a/runtime/src/main.cpp b/runtime/src/main.cpp
+index c2fbe77..6288aef 100644
+--- a/runtime/src/main.cpp
++++ b/runtime/src/main.cpp
+@@ -11,6 +11,7 @@
+ #include <sys/stat.h>
+ #endif
+ #include <ctime>
++#include "yww_perf.h"
+ #include <filesystem>
+ #include "platform/host.h"
+ #ifdef _WIN32
+@@ -252,6 +253,14 @@ int main(int argc, char** argv) {
+     // Windows sleeps in steps of the system timer (15.6 ms by default): sleep_for(1 ms) took
+     // 15.7 ms, the 3 ms AX frame loop ran in bursts and vsync waits alternated 15.7 / 31.5 ms.
+     // 1 ms resolution for the whole process; Windows restores it when the process exits.
++    // Keep the game clock consistent when the launcher or another window covers the TV.
++#ifdef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
++    PROCESS_POWER_THROTTLING_STATE timers{PROCESS_POWER_THROTTLING_CURRENT_VERSION,
++                                          PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, 0};
++    using SetInfo = BOOL (WINAPI*)(HANDLE, PROCESS_INFORMATION_CLASS, LPVOID, DWORD);
++    if (auto set_info = reinterpret_cast<SetInfo>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetProcessInformation")))
++        set_info(GetCurrentProcess(), ProcessPowerThrottling, &timers, sizeof timers);
++#endif
+     timeBeginPeriod(1);
+ #endif
+ #ifdef __ANDROID__
+@@ -297,7 +306,7 @@ int main(int argc, char** argv) {
+     }
+     install_crash_handler();
+     // which build on which system: also in crash logs (their last log lines)
+-    LOG("[boot] Twilight Princess HD %s (%s), %s", build::version(), build::commit(), reporthdr::os_description().c_str());
++    LOG("[boot] Yoshi's Woolly World %s (%s), %s", build::version(), build::commit(), reporthdr::os_description().c_str());
+     // test aid: WWHD_TEST_HOST_CRASH=1 crashes inside a system library (strlen of a bad pointer), so
+     // the crash log's module names can be checked (CTest crash_log_module, runtime/tools/crash_log_test.cmake)
+     if (getenv("WWHD_TEST_HOST_CRASH")) {
+@@ -353,6 +362,7 @@ int main(int argc, char** argv) {
+ 
+     LoadedModule m{};
+     const char* rpx_name = getenv("WWHD_RPX") ? getenv("WWHD_RPX") : "Zelda.rpx";
++    if (!strcmp(rpx_name,"pj023.rpx")) yperf::init();
+     std::string rpx = config::game_dir + "/code/" + rpx_name;
+     if (!load_rpx(rpx, m)) fatal("cannot load %s", rpx.c_str());
+     if (m.entry != g_recomp_entry_point) fatal("%s does not match the recompiled code", rpx.c_str());
+diff --git a/runtime/src/mods/tunic.cpp b/runtime/src/mods/tunic.cpp
+index 657ba5a..3e73a6d 100644
+--- a/runtime/src/mods/tunic.cpp
++++ b/runtime/src/mods/tunic.cpp
+@@ -79,7 +79,12 @@ std::string pack(const std::filesystem::path& game, const std::filesystem::path&
+     const auto out = dir / ("Kmdl-" + std::to_string(look) + ".pack.gz");
+     std::error_code ec;
+     if (std::filesystem::exists(out, ec)) return out.string();
+-    gzFile in = gzopen((game / "content/res/Object/Kmdl.pack.gz").c_str(), "rb");
++    const auto source = game / "content/res/Object/Kmdl.pack.gz";
++#ifdef _WIN32
++    gzFile in = gzopen_w(source.c_str(), "rb");
++#else
++    gzFile in = gzopen(source.c_str(), "rb");
++#endif
+     if (!in) return {};
+     std::vector<uint8_t> d;
+     for (uint8_t buf[1 << 16];;) {
+@@ -101,7 +106,7 @@ std::string pack(const std::filesystem::path& game, const std::filesystem::path&
+     gzFile o = gzopen(tmp.c_str(), "wb1");
+     const bool ok = o && gzwrite(o, d.data(), (unsigned)d.size()) == (int)d.size();
+     if (o) gzclose(o);
+-    if (!ok || (std::filesystem::rename(tmp, out, ec), ec)) return fprintf(stderr, "[tunic] could not write %s\n", out.c_str()), std::string();
++    if (!ok || (std::filesystem::rename(tmp, out, ec), ec)) return fprintf(stderr, "[tunic] could not write %s\n", out.string().c_str()), std::string();
+     return out.string();
+ }
+ }  // namespace mods::tunic
+diff --git a/runtime/src/platform/input_sdl.cpp b/runtime/src/platform/input_sdl.cpp
+index 7f1ea18..d6dd86c 100644
+--- a/runtime/src/platform/input_sdl.cpp
++++ b/runtime/src/platform/input_sdl.cpp
+@@ -1,6 +1,7 @@
+ #include <cstring>
+ // SDL3 keyboard/gamepad input. Stable key IDs preserve existing controls.json mappings.
+ #include "input_sdl.h"
++#include "../yww_perf.h"
+ #include "keycodes.h"
+ #include "mouse_sdl.h"
+ #include "../input.h"
+@@ -303,7 +304,11 @@ static void sensor_event(const SDL_GamepadSensorEvent& e){
+ static void open_controller(SDL_JoystickID id){
+  std::lock_guard lk(g_pads_mu);
+  if(g_controllers.contains(id))return;
++ const char* which=getenv("YWW_PAD_PATH");
++ const char* path=SDL_GetGamepadPathForID(id);
++ if(which && *which && (!path || strcmp(path,which)!=0)) return;
+  if(auto* pad=SDL_OpenGamepad(id)){g_controllers[id]=pad;
++  LOG("[input] SDL gamepad: %s", SDL_GetGamepadName(pad));
+   // asking for a rumble of zero intensity also tells us whether the controller has a motor
+   if(SDL_RumbleGamepad(pad,0,0,0))g_rumble_controllers.insert(id);
+   if(g_sensors_on)set_sensors_locked(pad,true);}
+@@ -427,6 +432,7 @@ void update(){
+   stick(SDL_GAMEPAD_AXIS_LEFTX,SDL_GAMEPAD_AXIS_LEFTY,kPadLSUp,kPadLSDown,kPadLSLeft,kPadLSRight);stick(SDL_GAMEPAD_AXIS_RIGHTX,SDL_GAMEPAD_AXIS_RIGHTY,kPadRSUp,kPadRSDown,kPadRSLeft,kPadRSRight);
+  }
+  auto state=input_map::controller_state(input_map::current(),v);std::lock_guard lk(g_mu);std::copy(std::begin(v),std::end(v),g_values);g_pad=state;
++ if(yperf::active)yperf::poll_us.store(yperf::timestamp_us(),std::memory_order_relaxed);
+  if(!overlay::blocks_input()&&!getenv("WWHD_NO_HOST_INPUT"))motion::poll_recalibrate(v,g_keys);
+ }
+ // debug: WWHD_PRESS=1000-1010:8000,1500-1505:0008 holds VPAD buttons (hex) during TV frame ranges
+diff --git a/runtime/src/threads.cpp b/runtime/src/threads.cpp
+index e188c77..6d991f1 100644
+--- a/runtime/src/threads.cpp
++++ b/runtime/src/threads.cpp
+@@ -1,3 +1,4 @@
++#include "yww_perf.h"
+ // Guest threads run on host pthreads. OS synchronization objects live in guest
+ // memory (the game allocates them) and are backed by host objects keyed by
+ // their guest address.
+@@ -579,6 +580,7 @@ static void* thread_main(void* p) {
+     // without getting CPU time
+     host::boost_thread_priority();
+     const bool is_main = ht->guest == g_main_guest;
++    yperf::main_guest = is_main;
+     LOG("[thread] start \"%s\" core %d prio %d affinity %X thread=%08X entry=%08X%s", name.c_str(), ht->core,
+         (int)ld32(ht->guest + osthread::kBasePrio), ld32(ht->guest + osthread::kAffinity), ht->guest, ht->entry,
+         is_main ? " rpx-main" : "");
+@@ -1326,6 +1328,7 @@ HLE(coreinit, OSWaitRendezvous) {
+         return;
+     }
+     const uint32_t gen = r->gen;
++    yperf::Timer wait_timer(yperf::Barrier, yperf::main_guest);
+     park_wait(lk, r->cv, [&] { return r->gen != gen; }, W_RDV, object);
+     if (g_boot_trace)
+         LOG("[boot] OSWaitRendezvous return object=%08X thread=%08X core=%u lr=%08X -> 1",
+diff --git a/runtime/src/yww_perf.h b/runtime/src/yww_perf.h
+new file mode 100644
+index 0000000..1b573db
+--- /dev/null
++++ b/runtime/src/yww_perf.h
+@@ -0,0 +1,100 @@
++// Local YWW diagnostics. Counters describe completions between two guest swap
++// calls. Render, I/O and guest threads overlap, so do not add the columns.
++#pragma once
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <ctime>
++#include <filesystem>
++#include <mutex>
++namespace yperf {
++using Clock = std::chrono::steady_clock;
++enum Index { Sync, Reserve, Task, Barrier, Gpu, Acquire, Present, Pipeline,
++             Shader, Upload, Checkpoint, Io, Pipelines, Shaders, ReadBytes, Draws, Queued, Ready, Deferred, Pacing, InputAge, PollAge, Reads, Count };
++inline std::atomic<unsigned long long> counters[Count]{};
++inline bool active = false;
++inline bool smooth = false, probe = false;
++inline thread_local bool main_guest = false;
++inline FILE* file = nullptr;
++inline std::mutex lock;
++inline Clock::time_point start, previous;
++inline void add(Index metric, unsigned long long n) {
++    counters[metric].fetch_add(n, std::memory_order_relaxed);
++}
++inline void elapsed(Index metric, Clock::duration duration) {
++    add(metric, std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count());
++}
++struct Timer {
++    Index metric;
++    Clock::time_point begin;
++    explicit Timer(Index index, bool condition=true) : metric(index),
++        begin(active && condition ? Clock::now() : Clock::time_point{}) {}
++    ~Timer() { if (begin != Clock::time_point{}) elapsed(metric, Clock::now()-begin); }
++};
++inline std::atomic<long long> poll_us{}, read_us{};
++inline long long timestamp_us() {
++    return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
++}
++inline void record_input() {
++    if (!active) return;
++    auto now = timestamp_us();
++    const auto poll = poll_us.load(std::memory_order_relaxed);
++    counters[PollAge].store(poll && now >= poll ? now - poll : 0, std::memory_order_relaxed);
++    read_us.store(now, std::memory_order_relaxed);
++    add(Reads, 1);
++}
++inline void init() noexcept {
++    try {
++        const char* mode=std::getenv("YWW_ASYNC_COMPILE");
++        smooth=!mode || *mode!='0';
++        if (auto flag = std::getenv("YWW_TRACE")) if (*flag=='0') return;
++        std::error_code ec;
++        std::filesystem::create_directories("performance",ec);
++        if (ec) return;
++        char name[100]{};
++        auto t=std::time(nullptr);
++        auto local=std::localtime(&t);
++        if (!local || !std::strftime(name,sizeof name,"performance/frames-%Y%m%d-%H%M%S.csv",local)) return;
++        file=std::fopen(name,"wbx");
++        if (!file) return;
++        std::fprintf(stderr,"[timing] %s (microseconds, overlapping counters)\n",name);
++        std::fputs("frame,since_start_us,interval_us,render_sync_us,queue_wait_us,main_task_us,main_barrier_us,gpu_wait_us,acquire_us,present_us,pipeline_us,shader_us,texture_us,cache_snapshot_us,io_us,pipelines,shaders,read_bytes,draws,async_queued,async_ready,deferred_draws,pace_us,kpad_to_swap_us,poll_to_kpad_us,kpad_reads\n",file);
++        std::fflush(file);
++        start=Clock::now();
++        active=true;
++    } catch (...) {}
++}
++inline void flush() {
++    if (active) { std::lock_guard guard(lock); std::fflush(file); }
++}
++inline void sample(unsigned long long frame, unsigned long long draws) {
++    if (!active) return;
++    static unsigned long long lastDraws=0;
++    std::lock_guard guard(lock);
++    auto now=Clock::now();
++    auto us=[](Clock::duration d){ return (long long)std::chrono::duration_cast<std::chrono::microseconds>(d).count(); };
++    auto dt=previous==Clock::time_point{} ? 0 : us(now-previous);
++    previous=now;
++    unsigned long long v[Count];
++    for(int i=0;i<Count;++i) {
++        v[i]=counters[i].exchange(0,std::memory_order_relaxed);
++        if (i<Pipelines) v[i]/=1000;
++    }
++    v[Pacing]/=1000;
++    const auto read = read_us.exchange(0, std::memory_order_relaxed);
++    const auto submitted = std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count();
++    v[InputAge] = read && submitted>=read ? submitted-read : 0;
++    v[Draws]=draws-lastDraws;
++    lastDraws=draws;
++    char row[512];
++    int n=std::snprintf(row,sizeof row,"%llu,%lld,%lld",frame,us(now-start),dt);
++    for(auto value:v)n+=std::snprintf(row+n,sizeof row-n,",%llu",value);
++    row[n++]='\n';
++    std::fwrite(row,1,n,file);
++    if (!(frame%60) || dt>=40000) std::fflush(file);
++    if (dt>=40000) std::fprintf(stderr,
++        "[timing] frame %llu: %lld us, render sync %llu, pipeline %llu (%llu new), shader %llu, GPU wait %llu, texture %llu, IO %llu us\n",
++        frame,dt,v[Sync],v[Pipeline],v[Pipelines],v[Shader],v[Gpu],v[Upload],v[Io]);
++}
++} // namespace yperf
+diff --git a/runtime/tools/game_languages_test.cpp b/runtime/tools/game_languages_test.cpp
+index 238d963..b6b6418 100644
+--- a/runtime/tools/game_languages_test.cpp
++++ b/runtime/tools/game_languages_test.cpp
+@@ -15,8 +15,13 @@ int main() {
+     assert(choose(0, "us").region == kJapan);  // Japanese text only with the Japanese region
+     assert(choose(7, "").language == 1 && choose(7, "").region == kUsa);  // Korean: English
+     assert(region_from_code("EUR") == kEurope && region_from_code("x") == 0 && std::string(region_code(kJapan)) == "jp");
++#ifdef _WIN32
++    _putenv_s("WWHD_LANGUAGE", "5");
++    _putenv_s("WWHD_LANGUAGE_REGION", "eu");
++#else
+     setenv("WWHD_LANGUAGE", "5", 1);
+     setenv("WWHD_LANGUAGE_REGION", "eu", 1);
++#endif
+     assert(current().language == 5 && current().region == kEurope);
+     puts("game_languages_test: variants, regions, fallback, environment passed");
+ }
+diff --git a/runtime/tools/input_sdl_test.cpp b/runtime/tools/input_sdl_test.cpp
+index f51ef53..2cfa478 100644
+--- a/runtime/tools/input_sdl_test.cpp
++++ b/runtime/tools/input_sdl_test.cpp
+@@ -37,6 +37,7 @@ static void set_env(const char* name,const char* value){
+ int main(){
+  SDL_SetHint(SDL_HINT_VIDEO_DRIVER,"dummy");
+  assert(SDL_Init(SDL_INIT_EVENTS|SDL_INIT_VIDEO));
++ set_env("YWW_PAD_PATH", "skip-real-devices");
+  input::init();input_map::set_current(input_map::Mapping::defaults(),false);
+  auto key=[](SDL_Scancode code,bool down){SDL_Event e{};e.type=down?SDL_EVENT_KEY_DOWN:SDL_EVENT_KEY_UP;e.key.scancode=code;input::handle_event(e);};
+  key(SDL_SCANCODE_K,true);assert(input::read().buttons&input::kA);
+@@ -66,10 +67,10 @@ int main(){
+   stateKey(slot,SDL_KMOD_RSHIFT);assert(savedSlot==slot&&saveRequests==2*slot);
+  }
+  const int saves=saveRequests,loads=loadRequests;
+- SDL_setenv_unsafe("WWHD_GAME_UI_ONLY","1",1);
++ set_env("WWHD_GAME_UI_ONLY","1");
+  stateKey(2,SDL_KMOD_LSHIFT);stateKey(3,SDL_KMOD_NONE);
+  assert(saveRequests==saves&&loadRequests==loads);
+- SDL_unsetenv_unsafe("WWHD_GAME_UI_ONLY");
++ set_env("WWHD_GAME_UI_ONLY",nullptr);
+  stateKey(1,SDL_KMOD_LSHIFT,true);stateKey(1,SDL_KMOD_NONE,false,controls);
+  stateKey(1,SDL_KMOD_LSHIFT,false,nullptr,SDL_EVENT_KEY_UP);
+  stateKey(6,SDL_KMOD_NONE);input::set_prompt_window(nullptr);stateKey(1,SDL_KMOD_NONE);
+@@ -93,9 +94,41 @@ int main(){
+  static std::atomic<Uint16> motorLow{0},motorHigh{0};static std::atomic<int> motorCalls{0};
+  SDL_VirtualJoystickDesc desc;SDL_INIT_INTERFACE(&desc);
+  desc.type=SDL_JOYSTICK_TYPE_GAMEPAD;desc.naxes=SDL_GAMEPAD_AXIS_COUNT;desc.nbuttons=SDL_GAMEPAD_BUTTON_COUNT;desc.name="rumble test pad";
++ desc.vendor_id=0x1234;
+  desc.Rumble=[](void*,Uint16 low,Uint16 high){motorLow=low;motorHigh=high;++motorCalls;return true;};
++ set_env("YWW_PAD_PATH", nullptr);
+  const SDL_JoystickID padId=SDL_AttachVirtualJoystick(&desc);assert(padId);
+  for(SDL_Event e;SDL_PollEvent(&e);)input::handle_event(e);  // SDL_EVENT_GAMEPAD_ADDED opens it
++ auto* joystick=SDL_OpenJoystick(padId);
++ assert(joystick);
++ SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS,"1");
++ auto sample=[&](SDL_GamepadButton button,bool down){
++    assert(SDL_SetJoystickVirtualButton(joystick,button,down));
++    SDL_UpdateJoysticks();
++    input::update();
++    return input::read();
++ };
++ auto layout=input_map::Mapping::defaults();
++ input_map::set_current(layout,false);
++ assert(sample(SDL_GAMEPAD_BUTTON_EAST,true).buttons==input::kA);
++ assert(sample(SDL_GAMEPAD_BUTTON_EAST,false).buttons==0);
++ assert(sample(SDL_GAMEPAD_BUTTON_SOUTH,true).buttons==input::kB);
++ assert(sample(SDL_GAMEPAD_BUTTON_SOUTH,false).buttons==0);
++ layout.pad[input_map::kA]=input_map::kPadA;
++ layout.pad[input_map::kB]=input_map::kPadB;
++ layout.pad[input_map::kX]=input_map::kPadX;
++ layout.pad[input_map::kY]=input_map::kPadY;
++ input_map::set_current(layout,false);
++ assert(sample(SDL_GAMEPAD_BUTTON_SOUTH,true).buttons==input::kA);
++ assert(sample(SDL_GAMEPAD_BUTTON_SOUTH,false).buttons==0);
++ assert(sample(SDL_GAMEPAD_BUTTON_WEST,true).buttons==input::kX);
++ assert(sample(SDL_GAMEPAD_BUTTON_WEST,false).buttons==0);
++ assert(SDL_SetJoystickVirtualAxis(joystick,SDL_GAMEPAD_AXIS_LEFTX,32767));
++ SDL_UpdateJoysticks();
++ input::update();
++ assert(input::read().lx>0.99f);
++ SDL_CloseJoystick(joystick);
++ puts("SDL virtual pad: Nintendo and Xbox/PlayStation layouts, release and stick passed");
+  SDL_ShowWindow(game);for(SDL_Event e;SDL_PollEvent(&e);)input::handle_event(e);
+  const bool focused=SDL_GetKeyboardFocus()!=nullptr;  // the dummy driver may give no window the keyboard
+  const uint8_t on[15]={0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF};
+diff --git a/runtime/tools/mod_content_fs_test.cpp b/runtime/tools/mod_content_fs_test.cpp
+index a877346..40a5c85 100644
+--- a/runtime/tools/mod_content_fs_test.cpp
++++ b/runtime/tools/mod_content_fs_test.cpp
+@@ -235,6 +235,13 @@ int main(int argc,char** argv){
+  // Directory enumeration retains original names but must describe replacement sizes.
+  mem::write_cstr(base,"/vol/content/res/Object",1024);assert(call("coreinit:FSOpenDir",{0,0,base,base+1100,0})==0);auto dir=ld32(base+1100);bool found=false;
+  while(call("coreinit:FSReadDir",{0,0,dir,base+2048,0})==0){if(mem::read_cstr(base+2048+0x64)=="model.arc"){found=true;assert(ld32(base+2048+0x10)==strlen(expected));}}
++ assert(found);
++ // A second pass must start at the beginning even after the iterator hit EOF.
++ assert(call("coreinit:FSRewindDir",{0,0,dir,0})==0);
++ found=false;
++ while(call("coreinit:FSReadDir",{0,0,dir,base+2048,0})==0) {
++     if(mem::read_cstr(base+2048+0x64)=="model.arc") found=true;
++ }
+  assert(found);assert(call("coreinit:FSCloseDir",{0,0,dir})==0);
+  check_save(root);
+  check_queue();

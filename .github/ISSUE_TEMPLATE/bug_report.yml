@@ -1,0 +1,34 @@
+name: Bug report / 问题反馈
+description: Report a desktop build, input, graphics or gameplay problem.
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Attach only a reviewed report.json from Export report. Keep raw logs, game data, keys, screenshots, translations and saves private.
+        请只附上检查过的诊断 JSON。不要上传原始日志、游戏文件、密钥、截图、翻译或存档。
+  - type: input
+    id: environment
+    attributes:
+      label: OS, GPU, driver, controller and connection / 系统、显卡、驱动和手柄
+    validations:
+      required: true
+  - type: input
+    id: revision
+    attributes:
+      label: Commit and game version / 代码版本及游戏版本
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps, expected behavior and actual behavior / 复现步骤、预期和实际表现
+      description: Include the level, settings, frequency and whether a second attempt behaves differently.
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Diagnostic JSON / 诊断报告
+      description: Paste the reviewed summary, or describe the build error without local paths.
+      render: json

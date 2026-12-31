@@ -1,0 +1,174 @@
+无法启动 SDL 手柄服务|Could not start SDL controllers
+左摇杆    {0,4:0}%   {1,4:0}%        右摇杆    {2,4:0}%   {3,4:0}%|Left   {0,4:0}%   {1,4:0}%       Right   {2,4:0}%   {3,4:0}%
+B 下 / A / ×|B bottom / A / ×
+A 右 / B / ○|A right / B / ○
+Y 左 / X / □|Y left / X / □
+X 上 / Y / △|X top / Y / △
+十字键|D-pad
+左摇杆|Left stick
+右摇杆|Right stick
+按下| click
+＋开始|+ Start
+－选择|− Select
+设置文件格式有误。|Invalid settings file.
+找不到游戏资源，请检查原游戏目录与 assets 链接。|Import a game and finish the build first.
+缺少简体中文资源。请检查 zh-CN 文件夹。|Add your own Chinese overlay under zh-CN or select Japanese.
+存档含链接，已取消操作。|Save contains a link.
+请先退出游戏。|Exit the game first.
+还没有存档，请先在游戏中保存进度。|Save your progress in the game first.
+请先退出游戏并选择有效备份。|Exit the game and choose a valid backup.
+游戏主页|Home
+画面与声音|Video & audio
+手柄设置|Controllers
+按键映射|Key bindings
+存档管理|Saves
+开启   ·   FIFO|On · FIFO
+低延迟   ·   Mailbox|Low latency · Mailbox
+关闭   ·   Immediate|Off · Immediate
+耀西的毛线世界    ·    游戏启动器|Woolly World · Launcher
+耀西的毛线世界|Woolly World
+设置已保存，下次启动游戏时生效。|Saved for next launch.
+启动时自动保存设置|Settings auto-save on launch.
+已备份无法读取的设置，当前使用默认值。|Settings backed up. Using defaults.
+▶    开始游戏|▶    Play
+保存设置|Save
+渲染倍数|Resolution
+确认  |OK  
+      返回  |   Back  
+      开始  |   Start  
+      跳过动画  |   Skip  
+推荐|Recommended
+显示|Display
+垂直同步|VSync
+画面缩放|Scaling
+平滑|Smooth
+锐利|Sharp
+整数倍|Integer
+全屏启动|Fullscreen
+FXAA 抗锯齿|FXAA
+各向异性过滤|Anisotropic filtering
+性能|Performance
+异步呈现|Async present
+管线预热|Prewarm
+缓冲缓存|Buffer cache
+新特效编译|New effects
+优先流畅   ·   后台编译|Smooth · Background
+完整绘制   ·   等待编译|Complete · Wait
+优先流畅时，新特效可能稍晚出现或短暂缺失。完整绘制会等待编译完成。|Background compilation may delay or skip brief effects.
+游戏音量|Volume
+恢复推荐画面设置|Reset video settings
+仅键盘|Keyboard only
+等待连接手柄|Connect a controller
+ 个手柄已连接| connected
+等待连接或选择手柄|Choose a controller
+请按手柄按键或推动摇杆|Press a button or move a stick
+自动识别   ·   所有手柄控制同一玩家|Auto · All controllers control player 1
+只用键盘|Keyboard only
+（无法打开）| (unavailable)
+指定手柄已断开|Controller disconnected
+输入设备|Input devices
+手柄|Controller
+未检测到手柄，连接后会自动刷新。|Connect a controller to update this list.
+摇杆死区|Stick dead zone
+低延迟输入|Low latency
+同时对手柄和键盘生效|Controller and keyboard
+手柄布局|Layout
+已应用 Switch Pro 布局，右侧 A 键确认。|Switch Pro layout. Confirm with A.
+已应用 Xbox / PlayStation 布局，下方 A / × 确认。|Xbox / PlayStation layout. Confirm with A / ×.
+自定义按键|Customize
+当前确认键    |Confirm    
+         返回键    |         Back    
+实时输入测试|Live input
+未绑定|Unbound
+恢复键盘默认|Reset keyboard
+恢复 Switch Pro|Reset Switch Pro
+手柄面键按 Switch / Xbox / PS 排列|Switch / Xbox / PS
+K 或空格|K or Space
+空格|Space
+左 Alt|Left Alt
+右 Alt|Right Alt
+游戏按键|Action
+键盘|Keyboard
+手柄物理位置|Controller
+当前存档|Current save
+暂无存档。创建游戏进度后即可备份。|Save in-game to create a backup.
+最近写入   {0:yyyy-MM-dd  HH:mm:ss}      {1} 个文件    {2:N1} KB|Updated   {0:yyyy-MM-dd  HH:mm:ss}      {1} files    {2:N1} KB
+备份存档|Back up
+存档已备份。|Save backed up.
+打开存档目录|Open saves
+打开备份目录|Open backups
+备份记录|Backups
+还原前自动保留当前存档。请在游戏退出后操作。|Restore keeps a copy of the current save. Exit the game first.
+尚未创建备份|No backups
+还原|Restore
+将当前进度备份并还原到 |Back up and restore from 
+还原存档|Restore save
+还原完成，原进度保留在备份记录里。|Restored. Previous save backed up.
+游戏正在运行，请先退出游戏。|Exit the game first.
+游戏运行中，退出游戏后可修改设置。|Exit the game to change settings.
+游戏已退出。|Game closed.
+游戏退出码 |Exit code 
+，请检查 player 下的 launcher-game.log。|. See launcher-game.log.
+启动器|Launcher
+导入目录|Import folder
+导入游戏 ZIP|Import game ZIP
+选择包含 code 和 content 的目录，导入后自动编译。|Choose the folder containing code and content. The build starts automatically.
+导入存档|Import save
+导出存档|Export save
+导出诊断|Export report
+正在处理，首次编译可能需要几分钟。|Working. First build may take several minutes.
+操作完成。|Done.
+操作失败，查看 transfer.log。|Failed. See transfer.log.
+导入会备份当前进度。继续？|Back up and replace current progress?
+重新编译|Rebuild
+已安装|Installed
+请导入日版 v32 游戏目录或 ZIP。|Import your JP v32 folder or ZIP.
+选择游戏目录|Select game folder
+导入存档备份|Imported backup
+
+查看诊断|Open report
+缺少英文资源，请检查游戏目录中的 US_English 文件夹。|Check the US_English folder in your game directory.
+正在检查游戏文件|Checking game files
+正在准备运行库|Preparing runtime
+正在转换游戏代码|Translating game code
+正在配置构建|Configuring build
+正在编译游戏|Building game
+正在复制文件|Copying files
+游戏资源缺失，查看 transfer.log。|Missing resources. See transfer.log.
+编译失败，查看 transfer.log 后重新编译。|Build failed. See transfer.log and retry.
+导入失败，查看 transfer.log。|Import failed. See transfer.log.
+已导入，需重新编译。|Imported. Rebuild required.
+语言|Language
+语言已保存。|Language saved.
+还原前|Before restore
+语言与翻译|Languages
+启动器语言|Launcher language
+游戏语言|Game language
+部分翻译|Partial
+需要修复|Needs repair
+语言包不可用，已切换到英语。|Pack unavailable. Switched to English.
+葡萄牙语和俄语仅有少量原文，其余显示英语。|Portuguese and Russian have limited text. Other lines use English.
+第三方语言包|Community translations
+选择带有 content 的文件夹或 ZIP。仅导入可信来源的翻译。|Choose a folder or ZIP containing content. Only use trusted translations.
+导入文件夹|Import folder
+导入 ZIP|Import ZIP
+刷新列表|Refresh
+尚未安装语言包。|No translation packs installed.
+本地目录 · zh-CN|Local folder · zh-CN
+更新|Update
+删除|Remove
+从 ZIP 更新？选择“否”可从文件夹更新。|Update from a ZIP? Choose No to use a folder.
+移除语言包并保留本地备份？|Remove this translation and keep a local backup?
+语言包已移除。|Translation removed.
+选择语言包文件夹|Choose a translation folder
+正在检查语言包…|Checking translation…
+安装并使用这个语言包？|Install and use this translation?
+更新并使用这个语言包？旧版将备份。|Update and use this translation? A backup will be kept.
+基础语言|Base language
+语言包已启用。|Translation enabled.
+语言包导入失败。|Could not import translation.
+游戏版本不匹配，请选择日版 v32。|Unsupported version. Choose JP v32.
+请选择包含 code/pj023.rpx 和 content 的目录。|Select the folder containing code/pj023.rpx and content.
+磁盘空间不足，请清理后重试。|Not enough free disk space.
+离线依赖缺失或损坏，请重新准备离线目录。|Offline files missing or corrupt. Prepare a new folder.
+下载失败，请检查网络或使用离线依赖。|Download failed. Check your network or use offline files.

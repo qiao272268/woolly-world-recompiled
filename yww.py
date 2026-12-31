@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
+"""Build the JP v32 Wii U release with the pinned desktop runtime."""
+import argparse
+import dependencies
+import languages
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parent
+WORK = ROOT / ".build"
+RUNTIME = WORK / "runtime"
+REMOTE = "https://github.com/cat99sky/twilight-princess-hd-recomp.git"
+PATCH_DIR = ROOT / "runtime-patches"
+PATCH_BASE = "2b1a6adba01279d7b0b6e174242db3a117c978e3"
+REVISION = "661056590dcab025df91ca8366575f6b21c9dc20"
+LOCAL_PATCHES = (
+    "07-geometry-raster-and-async.patch",
+    "08-vulkan-pacing.patch",
+    "09-particle-pipeline-warmup.patch",
+    "10-clear-as-depth.patch",
+    "11-desktop.patch",
+    "12-input-coverage.patch",
+    "13-fast-color-clear.patch",
+    "14-game-languages.patch",
+    "15-runtime-only.patch",
+)
+RUNTIME_TREE = "2fda61e36aba3bd4202c3da72b474b235e077bd7"
+PREVIOUS_TREES = (
+    "333af0311f44ff70ee714125401790b0cd3f017c",
+    "a7a8e6ff454e43a789c1ff9a731d94e19af0ca46",
+    "91d2b159964539f4a956e0397bf780f38174f676",
+    "caad78157b7fcd097e6a98a5b694e4960fd7cd01",
+    "cd72224fcd361f39edb42dae70ae271f499bd3e4",
+    "ec515c898f9a1218911a5872f84eb37693ad0cbd",
+    "39e46328858ff1c94f04b23958bcaae2b027b150",
+    "7760c12a5093ebb3fd0864786b1502639d97ba80",
+)
+PREVIOUS_REVISION = "e08a2e8e3544a864e13ee29dd899c2245846844b"
+LEGACY_REVISIONS = (
+    "7550439c0092dac7a458b5bd7f341626fe4424fb",
+    "3a50a4a12ebbd8dca102565067abb89cdfe9b20d",
+    "bd8d16b9166bc8ad02eb5f0f17bd335222325fb0",
+    "657f057fbd78bbe3e7c596eaccf75103c0238f2a",
+)
+RPX_SHA256 = "b403574f845cb3375444dbd10a3d6c16bf2e916a36079ef803cfe981caaf0005"
+
+
+def verify(game):
+    rpx = game / "code" / "pj023.rpx"
+    if not rpx.is_file() or not (game / "content").is_dir():
+        raise ValueError("Expected an extracted game directory with code/pj023.rpx and content/.")
+    with rpx.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if digest != RPX_SHA256:
+        raise ValueError(f"Unsupported executable ({digest}). See README for the JP v32 digest.")
+    print("Matched JP v32 executable.", flush=True)
+    return rpx
+
+
+def check_tree(git, expected, env=None):
+    actual = subprocess.check_output(git + ["write-tree", "--missing-ok"], text=True, env=env).strip()
+    if actual != expected:
+        raise ValueError(f"Runtime tree mismatch. Replayed {actual}, expected {expected}.")
+
+
+def apply_local_patches(git):
+    """Verify the standalone changes before touching the managed checkout."""
+    with tempfile.TemporaryDirectory(prefix="yww-index-") as folder:
+        env = dict(os.environ, GIT_INDEX_FILE=str(Path(folder) / "index"))
+        subprocess.run(git + ["read-tree", REVISION], env=env, check=True)
+        for name in LOCAL_PATCHES:
+            subprocess.run(git + ["apply", "--cached", str(PATCH_DIR / name)], env=env, check=True)
+        check_tree(git, RUNTIME_TREE, env)
+    # A detached local commit leaves a clean worktree and requires no Git identity.
+    commit = subprocess.check_output(
+        git + ["-c", "user.name=YWW build", "-c", "user.email=build@example.invalid",
+               "commit-tree", RUNTIME_TREE, "-p", REVISION, "-m", "Apply YWW runtime patches"],
+        text=True).strip()
+    subprocess.run(git + ["checkout", "--detach", commit], check=True)
+
+
+# Only these paths need file contents. Git can still verify the full tree IDs.
+RUNTIME_PATHS = (
+    "/*", "!/*/", "/runtime/", "/cmake/", "!/cmake/SetupGui.cmake", "!/cmake/Zstd.cmake",
+    "/tools/rpx.py", "/tools/recomp/*.py", "/docs/yww-vulkan-regression.md",
+)
+
+
+def select_sources(git):
+    subprocess.run(git + ["sparse-checkout", "set", "--no-cone", "--stdin"],
+                   input="\n".join(RUNTIME_PATHS) + "\n", text=True, check=True)
+
+
+def fetch_sources(git, *revisions):
+    # A named promisor remote lets checkout batch the selected missing blobs.
+    for key, value in (("url", REMOTE), ("promisor", "true"), ("partialclonefilter", "blob:none")):
+        subprocess.run(git + ["config", "remote.sources." + key, value], check=True)
+    dependencies.retry(lambda: subprocess.run(
+        git + ["fetch", "--no-tags", "--depth=1", "--filter=blob:none", "sources", *revisions],
+        check=True), "runtime")
+
+
+def fetch_runtime():
+    WORK.mkdir(exist_ok=True)
+    if not RUNTIME.exists():
+        subprocess.run(["git", "init", "-q", str(RUNTIME)], check=True)
+    if not (RUNTIME / ".git").is_dir():
+        raise ValueError("The runtime directory must be a Git checkout.")
+    git = ["git", "-C", str(RUNTIME)]
+    subprocess.run(git + ["config", "core.autocrlf", "false"], check=True)
+    head = subprocess.run(git + ["rev-parse", "--verify", "HEAD"], capture_output=True, text=True)
+    if subprocess.check_output(git + ["status", "--porcelain"]).strip():
+        raise ValueError("Use a clean runtime checkout. Keep local changes in a separate directory.")
+    current = head.stdout.strip()
+    if not head.returncode:
+        detached = subprocess.run(git + ["symbolic-ref", "-q", "HEAD"], capture_output=True)
+        if detached.returncode != 1:
+            raise ValueError("Unexpected runtime branch. Move .build/runtime aside and retry.")
+        if LOCAL_PATCHES and current != REVISION:
+            meta = subprocess.check_output(git + ["show", "-s", "--format=%T %P", "HEAD"], text=True)
+            if meta.split() == [RUNTIME_TREE, REVISION]:
+                select_sources(git)
+                print(f"Runtime tree {RUNTIME_TREE}", flush=True)
+                return
+            if any(meta.split() == [tree, REVISION] for tree in PREVIOUS_TREES):
+                select_sources(git)
+                apply_local_patches(git)
+                print(f"Runtime tree {RUNTIME_TREE}", flush=True)
+                return
+        if current not in (REVISION, PREVIOUS_REVISION, *LEGACY_REVISIONS):
+            raise ValueError("Unexpected runtime revision. Move .build/runtime aside and retry.")
+    select_sources(git)
+    if current != REVISION:
+        fetch_sources(git, REVISION)
+        subprocess.run(git + ["checkout", "--detach", REVISION], check=True)
+    if LOCAL_PATCHES:
+        apply_local_patches(git)
+    print(f"Runtime tree {RUNTIME_TREE}", flush=True)
+
+
+def check_patches():
+    """Replay the published changes in a disposable index, separate from player builds."""
+    series = sorted(PATCH_DIR.glob("*.patch"))
+    if not series:
+        raise ValueError("No runtime patches found.")
+    with tempfile.TemporaryDirectory(prefix="yww-patches-") as repo:
+        subprocess.run(["git", "init", "-q", repo], check=True)
+        git = ["git", "-C", repo]
+        subprocess.run(git + ["config", "core.autocrlf", "false"], check=True)
+        select_sources(git)
+        fetch_sources(git, PATCH_BASE, REVISION)
+        subprocess.run(git + ["checkout", "--detach", PATCH_BASE], check=True)
+        split = len(series) - len(LOCAL_PATCHES)
+        if split < 0 or tuple(p.name for p in series[split:]) != LOCAL_PATCHES:
+            raise ValueError("Missing or unexpected standalone runtime patches.")
+        for patch in series[:split]:
+            print(f"Checking {patch.name}", flush=True)
+            subprocess.run(git + ["apply", "--cached", str(patch)], check=True)
+        expected = subprocess.check_output(git + ["rev-parse", REVISION + "^{tree}"], text=True).strip()
+        check_tree(git, expected)
+        for patch in series[split:]:
+            print(f"Checking {patch.name}", flush=True)
+            subprocess.run(git + ["apply", "--cached", str(patch)], check=True)
+        if LOCAL_PATCHES:
+            check_tree(git, RUNTIME_TREE)
+        print(f"{len(series)} patches verified. Runtime tree {RUNTIME_TREE if LOCAL_PATCHES else expected}.",
+              flush=True)
+
+
+def build(game):
+    rpx = verify(game) if game is not None else None
+    dependencies.space(ROOT, 4096 * dependencies.MIB)
+    if dependencies.offline():
+        runtime = dependencies.offline_runtime()
+    else:
+        fetch_runtime()
+        runtime = RUNTIME
+    options = ["-DWWHD_BUNDLED_DEPS=ON", "-DCMAKE_POLICY_VERSION_MINIMUM=3.5", *dependencies.cmake_options()]
+    if sys.platform == "darwin":
+        # SDL's subdirectory needs Objective-C++ rules before the runtime's
+        # Vulkan host enables them. Load them in the top-level project first.
+        hook = WORK / "apple-languages.cmake"
+        hook.write_text("enable_language(OBJC OBJCXX)\n", encoding="ascii")
+        options += [f"-DCMAKE_PROJECT_wwhd_recomp_INCLUDE={hook}", "-DCMAKE_OBJCXX_STANDARD=20"]
+    mode = "jp-v32" if rpx else "smoke"
+    build_dir = WORK / mode
+    generated = build_dir / "generated"
+    generated.mkdir(parents=True, exist_ok=True)
+    if rpx:
+        # The shared runtime's default hook list belongs to another game.
+        # Stage its translator with the module layout intact and an empty hook set.
+        tools = build_dir / "tools"
+        translator = tools / "recomp"
+        translator.mkdir(parents=True, exist_ok=True)
+        for module in ("analyze.py", "ppc2c.py", "recomp.py"):
+            shutil.copyfile(runtime / "tools" / "recomp" / module, translator / module)
+        shutil.copyfile(runtime / "tools" / "rpx.py", tools / "rpx.py")
+        if list(translator.glob("hooks*.txt")):
+            raise ValueError("Unexpected hook list in the title translator directory.")
+        print("[build] translating", flush=True)
+        subprocess.run([sys.executable, str(translator / "recomp.py"), str(rpx), str(generated)], check=True)
+    else:
+        subprocess.run([sys.executable, str(runtime / "tools/recomp/stubgen.py"), str(generated)], check=True)
+    binary_dir = build_dir / "cmake"
+    cache = binary_dir / "CMakeCache.txt"
+    if cache.is_file():
+        for line in cache.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("CMAKE_HOME_DIRECTORY:INTERNAL=") and Path(line.split("=", 1)[1]) != runtime:
+                options.append("--fresh")  # Switching between a checkout and an offline bundle.
+    stamp = binary_dir / "runtime-revision"
+    stamp.unlink(missing_ok=True)
+    if os.name == "nt":
+        if os.environ.get("VULKAN_SDK"):
+            options.append(f"-DVulkan_INCLUDE_DIR={Path(os.environ['VULKAN_SDK']) / 'include'}")
+        options += [f"-DVulkan_LIBRARY={Path(os.environ['WINDIR']) / 'System32/vulkan-1.dll'}"]
+    print("[build] configuring", flush=True)
+    subprocess.run(["cmake", "-S", str(runtime), "-B", str(binary_dir), "-G", "Ninja",
+                    "-DCMAKE_C_COMPILER=clang", "-DCMAKE_CXX_COMPILER=clang++",
+                    "-DCMAKE_BUILD_TYPE=Release", "-DWWHD_RENDERER=VULKAN",
+                    f"-DGEN_DIR={generated}", *options], check=True)
+    print("[build] compiling", flush=True)
+    subprocess.run(["cmake", "--build", str(binary_dir), "--target", "wwhd"], check=True)
+    stamp.write_text(RUNTIME_TREE + "\n", encoding="ascii")
+    print(binary_dir / ("wwhd.exe" if os.name == "nt" else "wwhd"))
+
+
+def game_language(game, language):
+    return languages.resolve(WORK / "jp-v32", game, language)
+
+
+def run(game, save, language=None):
+    verify(game)
+    binary = WORK / "jp-v32/cmake" / ("wwhd.exe" if os.name == "nt" else "wwhd")
+    if not binary.is_file():
+        raise ValueError("Build this title first with: python3 yww.py build GAME")
+    stamp = binary.parent / "runtime-revision"
+    if not stamp.is_file() or stamp.read_text(encoding="ascii").strip() != RUNTIME_TREE:
+        raise ValueError("Runtime changed. Rebuild before playing: python3 yww.py build GAME")
+    save.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ, WWHD_RPX="pj023.rpx", WWHD_INTERP="0", WWHD_INTERP_FPS="60",
+               WWHD_GAME_UI_ONLY="1", WWHD_PRO_CONTROLLER="1", WWHD_VIEW_BUTTON="0")
+    if language:
+        env.pop("YWW_LOCALE_DIR", None)
+        env.update(game_language(game, language))
+    env.setdefault("WWHD_RES_SCALE", "1")
+    state = save.parent / "runtime"
+    state.mkdir(parents=True, exist_ok=True)
+    # The shared host appends its own "tphd" directory to XDG_CONFIG_HOME.
+    # Scope settings, mod profiles and shader data to this game.
+    env["XDG_CONFIG_HOME"] = str(state / "config")
+    env["XDG_CACHE_HOME"] = str(state / "cache")
+    os.chdir(state)
+    args = [str(binary), "--game", str(game), "--save", str(save)]
+    if os.name == "nt":
+        sys.exit(subprocess.call(args, env=env))
+    os.execve(binary, args, env)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="action", required=True)
+    sub.add_parser("fetch", help="fetch and check the pinned public runtime")
+    sub.add_parser("check-patches", help="replay the runtime patches and compare the entire pinned tree")
+    sub.add_parser("smoke", help="compile a placeholder runtime without game data")
+    for name in ("verify", "build", "run"):
+        cmd = sub.add_parser(name)
+        cmd.add_argument("game", type=Path, help="root of your extracted JP v32 game")
+        if name == "run":
+            cmd.add_argument("--language", default="en", help="Game text ID (see languages.py list)")
+            data = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
+            cmd.add_argument("--save", type=Path, default=data / "woolly-world-recompiled/save")
+    args = parser.parse_args()
+    if args.action == "fetch":
+        fetch_runtime()
+    elif args.action == "check-patches":
+        check_patches()
+    elif args.action == "smoke":
+        build(None)
+    elif args.action == "build":
+        build(args.game.resolve())
+    elif args.action == "verify":
+        verify(args.game.resolve())
+    else:
+        run(args.game.resolve(), args.save.resolve(), args.language)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+        sys.exit(str(error))
